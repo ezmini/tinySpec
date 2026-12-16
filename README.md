@@ -2,19 +2,19 @@
 
 本仓库包含完整 hello App 源码、公共 SDK、主机客户端、最小示例和匹配的 Runtime 二进制；不包含 Runtime/IAP 实现。由完整工程的 `make sdk-export` 生成。
 
-## 最新版功能 · catxuan v_116
+## catxuan v.116
 
 | 光谱分析 | 玻璃及滤镜 |
 | --- | --- |
-| ![catxuan v_116 光谱分析界面](Docs/images/v116-spectrum.png) | ![catxuan v_116 玻璃及滤镜界面](Docs/images/v116-glass.png) |
+| ![catxuan v.116 光谱分析界面](Docs/images/catxuan-v116-spectrum-smooth.png) | ![catxuan v.116 玻璃及滤镜界面](Docs/images/catxuan-v116-glass-smooth.png) |
 | **UV 截止** | **测光表** |
-| ![catxuan v_116 UV 截止界面](Docs/images/v116-uv.png) | ![catxuan v_116 测光表界面](Docs/images/v116-meter.png) |
+| ![catxuan v.116 UV 截止界面](Docs/images/v116-uv.png) | ![catxuan v.116 测光表界面](Docs/images/v116-meter.png) |
 
-*截图来自 catxuan v_116 开发测试的画面输出，显示的是测试读数，并非实机测量结果。*
+*截图来自 catxuan v.116 开发测试的画面输出，显示的是测试读数，并非实机测量结果。*
 
 适配 **tinySpec C3 / Runtime r6**。长按依次切换以下模式，冷启动恢复上次保存的页面。
 
-| 模式 | catxuan v_116 功能 |
+| 模式 | catxuan v.116 功能 |
 | --- | --- |
 | 光谱分析 | 对最近 1 秒的采样先做平均，再归一化显示光谱曲线。 |
 | 玻璃及滤镜 | 捕获参考光源后，对照查看玻璃或滤镜的透射表现。 |
@@ -25,8 +25,8 @@
 
 | 版本 | 变化 |
 | --- | --- |
-| catxuan v_116（2026-12-16） | 中文测光表当前版；采用线性曝光推荐，并保留读数和标尺的局部刷新。 |
-| catxuan v_112（2026-12-16） | 引入光谱滑动平均、双传感器 UV 采集和页面记忆；适配 Runtime r6。 |
+| catxuan v.116（2026-12-16） | 中文测光表当前版；采用线性曝光推荐，并保留读数和标尺的局部刷新。 |
+| catxuan v.112（2026-12-16） | 引入光谱滑动平均、双传感器 UV 采集和页面记忆；适配 Runtime r6。 |
 | v94（上游基线） | 原始 SDK 随附 hello v94 和 Runtime r6。 |
 
 同一功能的试验版和迭代细节见 [开发历史版本.md](开发历史版本.md)。
