@@ -4,9 +4,13 @@
 
 ## 最新版功能 · v116
 
-![tinySpec v116 四个测量模式：光谱分析、玻璃及滤镜、UV 截止、测光表](Docs/images/tinyspec-v116-overview.svg)
+| 光谱分析 | 玻璃及滤镜 |
+| --- | --- |
+| ![v116 光谱分析界面](Docs/images/v116-spectrum.png) | ![v116 玻璃及滤镜界面](Docs/images/v116-glass.png) |
+| **UV 截止** | **测光表** |
+| ![v116 UV 截止界面](Docs/images/v116-uv.png) | ![v116 测光表界面](Docs/images/v116-meter.png) |
 
-*功能示意图，非实机截图。*
+*截图来自 v116 开发测试的画面输出，显示的是测试读数，并非实机测量结果。*
 
 适配 **tinySpec C3 / Runtime r6**。长按依次切换以下模式，冷启动恢复上次保存的页面。
 
