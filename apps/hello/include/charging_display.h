@@ -61,7 +61,7 @@ static uint16_t charge_fish_pixel(uint16_t bg,int dx,int dy,int tail)
  }
  return (uint16_t)((((red+8)/16)<<11)|(((green+8)/16)<<5)|((blue+8)/16));
 }
-enum { CHARGE_FRAME_MS=30, CHARGE_WAVE_ROW=132 };
+enum { CHARGE_FRAME_MS=32, CHARGE_WAVE_ROW=132 };
 
 #if defined(__GNUC__) && !defined(__clang__)
 __attribute__((optimize("O3")))
@@ -79,9 +79,16 @@ void spectrum_display_charging(const RuntimeApi *api,const RuntimePowerReading *
  unsigned serial_known=known && (p->flags&RUNTIME_POWER_SERIAL_STATUS);
  unsigned state=energy | (valid<<7) | (usb<<8) | (host<<9) |
   (charging<<10) | (rx<<11) | (serial_known<<12);
- int full=!painted || state!=previous_state;
+ int full=!painted || ((state^previous_state)&~(1U<<11));
+ int serial_changed=state!=previous_state;
  uint32_t since_last=now-last;
- if(!full && (!charging || since_last<CHARGE_FRAME_MS))return;
+ if(!full && (!charging || since_last<CHARGE_FRAME_MS)) {
+  if(serial_changed) {
+   ui_field(api,208,110,!serial_known?"未知":!host?"未连接":rx?"接收中":"空闲",rx?UI_MINT:UI_MUTED,12,96);
+   previous_state=state;
+  }
+  return;
+ }
  if(!painted)fish_started=now;
  unsigned elapsed=(uint32_t)(now-fish_started);
  unsigned fish_time=elapsed>=12000?(elapsed-12000)%60000:60000;
@@ -100,14 +107,9 @@ void spectrum_display_charging(const RuntimeApi *api,const RuntimePowerReading *
   char percent[5]="--";
   if(valid)*number(percent,p->percentage)=0;
   unsigned w=charge_width(percent,72);
-  n=charge_text(glyphs,n,20,12,"tinySpec",10,0x8492);
-  n=charge_text(glyphs,n,21,42,percent,72,0xf7be);
-  if(valid)n=charge_text(glyphs,n,24+w,84,"%",24,0xa534);
-  n=charge_text(glyphs,n,23,120,charging?"Charging":usb?"USB powered":"Unplugged",10,0x97da);
-  n=charge_text(glyphs,n,228,47,"USB DATA",8,0x5b8f);
-  n=charge_text(glyphs,n,208,63,host?"Connected":usb?"Power only":"No host",10,0xd73c);
-  n=charge_text(glyphs,n,228,96,"SERIAL RX",8,0x5b8f);
-  n=charge_text(glyphs,n,256,112,!serial_known?"Unknown":!host?"No host":rx?"Active":"Idle",10,rx?0x97da:0x8492);
+  n=charge_text(glyphs,n,22,12,"tinySpec",10,UI_CYAN);
+  n=charge_text(glyphs,n,18,36,percent,72,0xffff);
+  if(valid)n=charge_text(glyphs,n,22+w,78,"%",24,UI_MINT);
  }
  unsigned first=full?0:CHARGE_WAVE_ROW;
  int stream=api->size>=offsetof(RuntimeApi,display_stream_end)+sizeof(api->display_stream_end) &&
@@ -157,7 +159,7 @@ void spectrum_display_charging(const RuntimeApi *api,const RuntimePowerReading *
     min_edge[layer]=low;max_edge[layer]=high;average[layer]=sum/1024;
    }
    for(unsigned dy=0;dy<rows;dy++) {
-    int y=row+dy;uint16_t bg=0x0021;
+    int y=row+dy;uint16_t bg=row<CHARGE_WAVE_ROW?0:0x0021;
     if(row>=CHARGE_WAVE_ROW) {
      int bottom=(y+1)*256;
      unsigned first_layer=bottom>=max_edge[2]+512?2:bottom>=max_edge[1]+512?1:0;
@@ -210,6 +212,18 @@ void spectrum_display_charging(const RuntimeApi *api,const RuntimePowerReading *
   row+=rows;
  }
  if(stream && api->display_stream_end())goto stream_failed;
+ if(full) {
+  ui_rect(api,22,30,276,1,UI_RULE);
+  ui_rect(api,193,44,1,77,UI_RULE);
+  ui_rect(api,208,83,84,1,UI_RULE);
+  ui_field(api,23,115,charging?"充电中":usb?"USB供电":"已断开",UI_MINT,12,110);
+  ui_field(api,208,46,"USB连接",UI_CYAN,12,96);
+  ui_field(api,208,62,host?"已连接":usb?"仅供电":"未连接",0xffff,12,96);
+  ui_field(api,208,94,"串口接收",UI_CYAN,12,96);
+ }
+ if(full || serial_changed) {
+  ui_field(api,208,110,!serial_known?"未知":!host?"未连接":rx?"接收中":"空闲",rx?UI_MINT:UI_MUTED,12,96);
+ }
  last=full?now:now-since_last%CHARGE_FRAME_MS;
  previous_state=state;painted=1;
  return;

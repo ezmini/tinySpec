@@ -30,7 +30,7 @@ static void publish(const RuntimeApi *api,uint32_t kind,const RuntimeSensorReadi
  *p++='}'; api->log(bytes,(uint32_t)(p-bytes));
 }
 
-void sensor_telemetry_poll(const RuntimeApi *api)
+void sensor_telemetry_poll(const RuntimeApi *api,unsigned page,int usb)
 {
  static uint32_t timestamp[6],seen;
  static uint32_t power_at;
@@ -51,6 +51,11 @@ void sensor_telemetry_poll(const RuntimeApi *api)
  if(api->version<0x10005 || api->size<offsetof(RuntimeApi,sensor_cached)+sizeof(api->sensor_cached) || !api->sensor_cached)return;
  for(uint32_t kind=1;kind<=6;kind++) {
   if(api->should_stop() || (api->key_pressed && api->key_pressed()))return;
+  /* The filter pages already take their own coherent snapshots. */
+  if(!usb) {
+   if(filter_page(page))continue;
+   if(kind!=RUNTIME_SENSOR_COLOR && !(page==0 && kind==RUNTIME_SENSOR_SPECTRAL))continue;
+  }
   if(!runtime_has_uv(api) &&
      (kind==RUNTIME_SENSOR_UV || kind==RUNTIME_SENSOR_ALS || kind==RUNTIME_SENSOR_ILLUMINANCE))continue;
   RuntimeSensorReading frame;
@@ -61,6 +66,8 @@ void sensor_telemetry_poll(const RuntimeApi *api)
   if((seen&mask) && error[i]==e && (e || timestamp[i]==frame.timestamp_ms))continue;
   seen|=mask;error[i]=e;
   if(!e)timestamp[i]=frame.timestamp_ms;
-  publish(api,kind,e?0:&frame,e);
+  if(usb)publish(api,kind,e?0:&frame,e);
+  else if(kind==RUNTIME_SENSOR_SPECTRAL)spectrum_display_update(api,e?0:&frame,e);
+  else spectrum_display_metric(api,kind,e?0:&frame,e);
  }
 }

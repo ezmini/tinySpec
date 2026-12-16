@@ -16,22 +16,14 @@
 /* Runtime leases own image/DMA tiles; App owns geometry and palette caches. */
 #define W 320
 #define TOP 48
-#define H 96
-#define AA 8
+#define H 88
+#define AA 4
 static void plant_init(const RuntimeApi *);
 static void plant_draw(const RuntimeApi *);
 static int ready;
 static int display_page;
-static int show_f5;
-static int raw_spectrum;
-static int plot_uncalibrated;
-static unsigned plot_end_nm=900;
 static int held,replaying;
 static int painting_page;
-static uint32_t display_cct,display_cct_stamp;
-static int display_cct_ready;
-static uint32_t display_lux_stamp,display_ra_stamp;
-static int display_lux_ready,display_ra_ready;
 static RuntimeSensorReading held_frames[6];
 static int32_t held_errors[6];
 #define HOLD_BLINK_HALF_PERIOD_MS 400U
@@ -45,8 +37,11 @@ typedef struct {uint32_t sum;uint16_t min,max;} CnnHold;
 static CnnHold hold_spd[51];
 static unsigned hold_spd_count;
 static RuntimeSpectrum cnn_frame;
-static int cnn_geometry;
-static uint32_t cnn_peak;
+/* Q8 heights are only for animation. Keep sensor samples untouched. */
+static uint16_t plot_from[51],plot_to[51],plot_shown[51];
+static int plot_active,plot_moving;
+static uint32_t plot_since,plot_last;
+static void animate_plot(const RuntimeApi *,uint32_t);
 static uint32_t hold_ra_flags;
 static uint32_t hold_stamps[7],hold_seen;
 static uint32_t hold_started_at,hold_locked_at;
@@ -97,6 +92,32 @@ static unsigned cnn_hold_value(unsigned i)
  const CnnHold *h=&hold_spd[i];
  return hold_mode==HOLD_MAX?h->max:hold_mode==HOLD_MIN?h->min:hold_spd_count?h->sum/hold_spd_count:0;
 }
+/* Only the 51 native decoder knots are plotted. Store timestamps so
+ * changes to integration time do not change the averaging interval. */
+enum { LIVE_FRAMES=32 };
+static uint16_t live_history[LIVE_FRAMES][51];
+static uint32_t live_time[LIVE_FRAMES];
+static unsigned live_count,live_slot;
+static void average_spectrum(const RuntimeSpectrum *next)
+{
+ uint32_t stamp=next->timestamp_ms;
+ if(live_count && (next->model_id!=cnn_frame.model_id ||
+    next->calibration_id!=cnn_frame.calibration_id))live_count=0;
+ if(live_count && stamp==cnn_frame.timestamp_ms)return;
+ while(live_count && stamp-live_time[(live_slot+LIVE_FRAMES-live_count)%LIVE_FRAMES]>=1000U)
+  live_count--;
+ if(live_count<LIVE_FRAMES)live_count++;
+ live_time[live_slot]=stamp;
+ cnn_frame=*next;
+ for(unsigned i=0;i<51;i++) {
+  live_history[live_slot][i]=next->values[i*8];
+  unsigned sum=0;
+  for(unsigned j=0;j<live_count;j++)sum+=live_history[(live_slot+LIVE_FRAMES-j)%LIVE_FRAMES][i];
+  cnn_frame.values[i*8]=(sum+live_count/2)/live_count;
+ }
+ live_slot=(live_slot+1)%LIVE_FRAMES;
+}
+
 static int cnn_load(const RuntimeApi *api,const RuntimeSensorReading *frame)
 {
  if(held && replaying && hold_collecting && hold_window_ready) {
@@ -112,26 +133,26 @@ static int cnn_load(const RuntimeApi *api,const RuntimeSensorReading *frame)
  if(e==RUNTIME_SENSOR_BUSY)return -1;
  if(e || !next.valid)return 0;
  if(frame && next.timestamp_ms!=frame->timestamp_ms)return -1;
- cnn_frame=next;return 1;
+ average_spectrum(&next);return 1;
 }
-static unsigned knot_count=13;
-static uint16_t plot_nm[14];
 static void draw_hold_marker(const RuntimeApi *);
 static void draw_xy(const RuntimeApi *,const RuntimeSensorReading *,int32_t);
 static uint16_t palette[W];
-/* Eight horizontal samples, analytically integrated over each pixel's height.
+/* Four horizontal samples, analytically integrated over each pixel's height.
  * Bounded App-owned storage; no large supersampled framebuffer. */
-static uint16_t stroke_lo[W*AA],stroke_hi[W*AA];
-/* Shared by geometry and rasterization: evaluate each Hermite sample once.
- * App-owned BSS also avoids the former 5KB geometry stack temporary. */
-static uint16_t stroke_center[W*AA];
+/* Overlay the meter strip with curve storage. Glass needs 2 x 188 x 4 samples. */
+_Static_assert(W*5>=188*8 && W*5>=W*AA,"Curve workspace too small");
+static union {
+ struct { uint16_t lo[W*5],hi[W*5],center[W*5]; } spectrum;
+ uint16_t ruler[30][W];
+} plot_buffer;
+#define stroke_lo plot_buffer.spectrum.lo
+#define stroke_hi plot_buffer.spectrum.hi
+#define stroke_center plot_buffer.spectrum.center
+
 typedef struct {int a,b,c,d;} CurveSegment;
-static CurveSegment curve[50]; /* Shared by raw13-segment and CNN50-segment paths. */
+static CurveSegment curve[50]; /* 50 segments between SDK decoder knots. */
 static int16_t stroke_top[W],stroke_bottom[W];
-static const uint16_t nm[]={380,407,424,450,473,516,546,560,596,636,687,748,855,900};
-static const uint8_t channel[]={12,6,0,7,8,15,1,2,9,13,14,3};
-static int use_calibrated_spectrum(const RuntimeApi *api)
-{return !raw_spectrum && (api->capabilities&RUNTIME_CAP_SPECTRAL);}
 static int ui_aa_field_height(const RuntimeApi *,int,int,const char *,uint16_t,unsigned,unsigned,int,uint16_t,unsigned);
 static int text(const RuntimeApi *api,int x,int y,const char *s,uint16_t color)
 {
@@ -148,7 +169,7 @@ static int text(const RuntimeApi *api,int x,int y,const char *s,uint16_t color)
  }
  return DISPLAY_INVALID;
 }
-/* Native-size 4-bit coverage, decoded directly into opaque two-row tiles. */
+/* Native-size 4-bit coverage, decoded directly into opaque tiles sized to the field. */
 static int ui_aa_field_height(const RuntimeApi *api,int x,int y,const char *s,uint16_t color,unsigned size,unsigned field_width,int centered,uint16_t background,unsigned height)
 {
  if(!height)height=size;
@@ -198,22 +219,25 @@ static int ui_aa_field_height(const RuntimeApi *api,int x,int y,const char *s,ui
   unsigned b=((color&31)*a+(background&31)*(15-a)+7)/15;
   shades[a]=(uint16_t)((r<<11)|(g<<5)|b);
  }
- for(unsigned row=0;row<height;row+=2) {
+ /* Pack narrow fields into fewer synchronous transfers at the same stack cost. */
+ unsigned capacity=592/width;
+ for(unsigned row=0;row<height;row+=capacity) {
   if(api->should_stop())return DISPLAY_STOPPED;
-  uint16_t pixels[296*2];
-  for(unsigned i=0;i<width*2;i++)pixels[i]=background;
+  unsigned rows=height-row<capacity?height-row:capacity;
+  uint16_t pixels[592];
+  for(unsigned i=0;i<width*rows;i++)pixels[i]=background;
   unsigned offset=centered==2?width-natural:centered?(width-natural)/2:0;
   for(unsigned k=0;k<length;k++) {
    if(chinese[k]) {
     const UiGlyph *g=chinese[k];
-    for(unsigned dy=0;dy<2;dy++)for(unsigned col=0;col<g->width;col++) {
+    for(unsigned dy=0;dy<rows;dy++)for(unsigned col=0;col<g->width;col++) {
      unsigned bit=(row+dy)*g->width+col;
      if(row+dy<12 && (g->bits[bit/8]&(0x80U>>(bit%8))))pixels[dy*width+offset+col]=color;
     }
     offset+=g->width;continue;
    }
    const UiAaGlyph *g=glyphs[k];
-   for(unsigned dy=0;dy<2;dy++) {
+   for(unsigned dy=0;dy<rows;dy++) {
     if(row+dy<g->top || row+dy>=g->top+g->h)continue;
     for(unsigned col=0;col<g->w;col++) {
      if(!remaining[k]) {
@@ -226,7 +250,7 @@ static int ui_aa_field_height(const RuntimeApi *api,int x,int y,const char *s,ui
    }
    offset+=g->width;
   }
-  unsigned rows=height-row<2?1:2;
+
   RuntimeDisplayDraw d={.op=DISPLAY_BITMAP,.x=x,.y=y+(int)row,
    .data.bitmap={.pixels=pixels,.count=width*rows,.width=width,.height=rows,.stride=width}};
   int result=api->display_draw(&d,sizeof(d));if(result)return result;
@@ -257,6 +281,66 @@ static char *number(char *p,uint32_t n)
  char b[10];unsigned c=0;do {b[c++]=(char)('0'+n%10);n/=10;}while(n);
  while(c) {*p++=b[--c];}
  return p;
+}
+/* The 380..780 nm plot spans 320 pixels. Label every other 20 nm tick. */
+enum { TICK_WIDTH=W/20 };
+static void draw_wavelength_axis(const RuntimeApi *api)
+{
+ for(unsigned tick=0;tick<=20;tick++) {
+  int x=(int)((tick*(W-1)+10)/20);
+  RuntimeDisplayDraw mark={.op=DISPLAY_FILL_RECT,.x=x,.y=TOP+H,
+                           .color=0x9cf3,.data.rect={1,tick%2?6:3}};
+  if(api->display_draw(&mark,sizeof(mark)))return;
+  if(tick%2 || tick==0 || tick==20) {
+   char label[4];
+   *number(label,380+20*tick)=0;
+   int center=tick==0?24:tick==20?296:x;
+   if(ui_center_field(api,center,TOP+H+(tick%2?8:20),label,0xffff,11,28))return;
+  }
+ }
+}
+static void ui_rect(const RuntimeApi *api,int x,int y,int width,int height,uint16_t color)
+{
+ RuntimeDisplayDraw rect={.op=DISPLAY_FILL_RECT,.x=x,.y=y,.color=color,.data.rect={width,height}};
+ api->display_draw(&rect,sizeof(rect));
+}
+
+enum { UI_CYAN=0x67bf, UI_GOLD=0xfe49, UI_MINT=0x77f5, UI_MUTED=0x9d58, UI_RULE=0x2166, UI_VIOLET=0xc4ff };
+static const uint16_t metric_colors[]={UI_MINT,UI_GOLD,UI_CYAN,UI_VIOLET};
+static int smooth_fraction(uint32_t elapsed,unsigned duration)
+{
+ if(elapsed>=duration)return 256;
+ int t=(int)(elapsed*256/duration);
+ return t*t*(768-2*t)/65536;
+}
+/* Shared display-only interpolation. Measurement and HOLD use original samples. */
+typedef struct {int from,to,shown;uint32_t since;} UiReading;
+static UiReading readings[5];
+static uint32_t last_motion;
+static void reset_readings(void)
+{
+ for(unsigned i=0;i<5;i++)readings[i]=(UiReading){INT32_MIN,INT32_MIN,INT32_MAX,0};
+}
+static void set_reading(unsigned i,int value,uint32_t now,int immediate)
+{
+ UiReading *r=&readings[i];
+ if(r->to==value && !immediate)return;
+ r->from=immediate || r->shown==INT32_MAX || r->shown==INT32_MIN || value==INT32_MIN?value:r->shown;
+ r->to=value;
+ r->since=now;
+}
+static int reading_changed(unsigned i,uint32_t now)
+{
+ UiReading *r=&readings[i];
+ if(r->shown==r->to)return 0;
+ unsigned duration=display_page==METER_PAGE?108U:160U;
+ uint32_t elapsed=now-r->since;
+ int f=elapsed>=duration?256:(int)(elapsed*192U/duration)+smooth_fraction(elapsed,duration)/4;
+ int delta=r->to-r->from;
+ int value=r->from+(delta/256)*f+((delta%256)*f)/256;
+ if(value==r->shown)return 0;
+ r->shown=value;
+ return 1;
 }
 #include "charging_display.h"
 #include "glass_display.h"
@@ -360,38 +444,6 @@ static void quality_score(const RuntimeApi *api,int x,int y,int32_t v,unsigned w
   }
  }
  quality_value(api,x,y,value,width,v==INT32_MIN?0x9cf3:0xffff);
-}
-static uint32_t spectrum_blue_ratio(const RuntimeSpectrum *s)
-{
- if(!s || !s->valid)return UINT32_MAX;
- uint32_t total=0,blue=0;
- for(unsigned i=0;i<401;i++) {total+=s->values[i];if(i>=20 && i<=120)blue+=s->values[i];}
- if(!total)return UINT32_MAX;
- uint64_t numerator=(uint64_t)blue*1000+total/2;
- unsigned lo=0,hi=1000;
- /* Freestanding RV32 has no 64-bit division helper. */
- while(lo<hi) {
-  unsigned mid=(lo+hi+1)/2;
-  if((uint64_t)total*mid<=numerator)lo=mid;else hi=mid-1;
- }
- return lo;
-}
-static int draw_blue_ratio(const RuntimeApi *api,int valid)
-{
- RuntimeSettings preferences=app_preferences(api);
- if(!preferences.blue_percent) {
-  RuntimeDisplayDraw d={.op=DISPLAY_FILL_RECT,.x=274,.y=22,.color=0,.data.rect={36,24}};
-  return api->display_draw(&d,sizeof(d));
- }
- if(text(api,274,22,"BL",0x9cf3))return DISPLAY_ERROR;
- uint32_t ratio=valid?spectrum_blue_ratio(&cnn_frame):UINT32_MAX;
- char label[7]="--    ";
- if(ratio!=UINT32_MAX) {
-  char *p=number(label,ratio/10);*p++='.';*p++=(char)('0'+ratio%10);*p++='%';
-  while(p<label+6)*p++=' ';
-  *p=0;
- }
- return text(api,274,34,label,0xffff);
 }
 static void quality_render(const RuntimeApi *api,const RuntimeLightQuality *q)
 {
@@ -912,23 +964,311 @@ static void draw_flicker(const RuntimeApi *api)
  flicker_stamp=stamp;flicker_frequency=frequency;
  flicker_error=error;flicker_seen=1;
 }
-/* Native MiSans coverage, with opaque fields to erase shorter previous values. */
-static int spectrum_metric_value(const RuntimeApi *api,unsigned column,const char *label)
+/* EV100 = log2(millilux / 2500), incident meter C=250.
+ * Round to tenths with Q16 half-step thresholds, without libm. */
+static int ev_tenths(uint32_t millilux)
 {
- unsigned width=0;
- for(const char *p=label;*p;p++)
-  for(unsigned i=0;i<sizeof(ui_font_24)/sizeof(*ui_font_24);i++)
-   if(ui_font_24[i].code==(uint8_t)*p) {width+=ui_font_24[i].width;break;}
- unsigned field_width=column==2?54:METRIC_WIDTH;
- unsigned size=width<=field_width?24:20;
- int result=ui_field_aligned(api,METRIC_X(column),METRIC_VALUE_Y,label,0xffff,size,field_width,0);
- if(!result && size==20) {
-  RuntimeDisplayDraw clear={.op=DISPLAY_FILL_RECT,.x=METRIC_X(column),.y=METRIC_VALUE_Y+20,
-                            .data.rect={.width=field_width,.height=4}};
-  result=api->display_draw(&clear,sizeof(clear));
- }
- return result;
+ static const uint32_t limits[]={67847,72717,77936,83530,89525,95950,102837,110218,118129,126607};
+ int ev=0;
+ while(millilux>=5000U*65536U) {millilux>>=1;ev+=10;}
+ while(millilux<2500U*65536U) {millilux<<=1;ev-=10;}
+ ev+=160;
+ for(unsigned i=0;i<10 && millilux>=2500U*limits[i];i++)ev++;
+ return ev;
 }
+
+/* Tenths of a stop. The shutter scale runs backwards, so aligned ticks
+ * satisfy Av + Tv = EV100 + log2(ISO / 100). */
+static const struct {const char *name;int av;} apertures[]={
+ {"1",0},{"1.4",10},{"2",20},{"2.8",30},{"4",40},
+ {"5.6",50},{"8",60},{"11",70},{"16",80},{"22",90}
+};
+static const struct {const char *name;int tv;} shutters[]={
+ {"8s",-30},{"4s",-20},{"2s",-10},{"1s",0},
+ {"2",10},{"4",20},{"8",30},{"15",39},{"30",49},
+ {"60",59},{"125",70},{"250",80},{"500",90},{"1000",100},{"2000",110}
+};
+static const struct {const char *name;int offset;} meter_iso[]={
+ {"100",0},{"200",10},{"400",20},{"800",30},{"1600",40},{"25",-20},{"50",-10}
+};
+static unsigned iso_index;
+static int meter_ev=INT32_MIN;
+
+
+typedef struct {unsigned aperture,shutter;} MeterPair;
+static MeterPair meter_recommend(int target)
+{
+ /* PS program line on the full-stop scale. Split the exposure change
+  * equally between Av and Tv until either end of the scale is reached. */
+ int stop=target>=0?(target+5)/10:(target-5)/10;
+ if(stop< -3)stop=-3;
+ if(stop>20)stop=20;
+ int av=stop>3?(stop-3)/2:0;
+ if(stop-av>11)av=stop-11;
+ return (MeterPair){(unsigned)av,(unsigned)(stop-av+3)};
+}
+
+static void meter_pair_label(char *label,MeterPair pair)
+{
+ const char *a=apertures[pair.aperture].name;
+ const char *t=shutters[pair.shutter].name;
+ *label++='F';
+ while(*a)*label++=*a++;
+ *label++=' ';*label++=' ';
+ int reciprocal=shutters[pair.shutter].tv>0;
+ if(reciprocal){*label++='1';*label++='/';}
+ while(*t)*label++=*t++;
+ if(reciprocal)*label++='s';
+ *label=0;
+}
+
+/* Compose ticks and labels together so a moving scale never flashes blank. */
+static int32_t ruler_bitmap(const RuntimeDisplayDraw *d,uint32_t size)
+{
+ (void)size;
+ if(d->op!=DISPLAY_BITMAP)return DISPLAY_INVALID;
+ for(unsigned row=0;row<d->data.bitmap.height;row++) {
+  int y=d->y+(int)row;
+  if(y<0 || y>=30)continue;
+  for(unsigned col=0;col<d->data.bitmap.width;col++) {
+   int x=d->x+(int)col;
+   if(x>=0 && x<W)plot_buffer.ruler[y][x]=d->data.bitmap.pixels[row*d->data.bitmap.stride+col];
+  }
+ }
+ return 0;
+}
+
+static int ruler_position,ruler_stage,ruler_q8,ruler_target,ruler_valid;
+static uint32_t ruler_time;
+static unsigned painted_iso,painted_pair;
+static int painted_ev;
+enum { PAIR_INK=0x97ee, PAIR_BG=0x0923 };
+static unsigned marked_shutter;
+static void aperture_tick(const RuntimeApi *api,unsigned i,int selected)
+{
+ int x=25+apertures[i].av*3;
+ ui_aa_field(api,x-14,63,apertures[i].name,selected?PAIR_INK:0xffff,16,28,1,selected?PAIR_BG:0);
+ ui_rect(api,x-1,80,3,11,selected?PAIR_INK:UI_CYAN);
+}
+static void draw_ruler(const RuntimeApi *api,int position)
+{
+ RuntimeApi canvas=*api;
+ canvas.display_draw=ruler_bitmap;
+ for(unsigned y=0;y<30;y++)
+  for(unsigned x=0;x<W;x++)plot_buffer.ruler[y][x]=0;
+ for(unsigned i=0;i<sizeof(shutters)/sizeof(*shutters);i++) {
+  int x=25+position-3*shutters[i].tv;
+  if(x < -15 || x>=W+15)continue;
+  uint16_t ink=i==marked_shutter?PAIR_INK:UI_GOLD;
+  for(int col=x-1;col<=x+1;col++)if(col>=0 && col<W)
+   for(unsigned row=0;row<11;row++)plot_buffer.ruler[row][col]=ink;
+  int wide=shutters[i].tv>=100;
+  int width=wide?30:26;
+  ui_aa_field(&canvas,x-width/2,wide?17:16,shutters[i].name,ink,wide?10:12,width,1,
+              i==marked_shutter?PAIR_BG:0);
+ }
+ /* Update the union of old and new scale bounds, including departing glyphs.
+  * Ticks occupy rows 0..10 and labels 16..27. The page background is black. */
+ int left=position-320,right=position+130;
+ if(ruler_valid) {
+  if(ruler_position-320<left)left=ruler_position-320;
+  if(ruler_position+130>right)right=ruler_position+130;
+ }
+ if(left<0)left=0;
+ if(right>W)right=W;
+ unsigned width=(unsigned)(right-left);
+ for(unsigned y=0;y<28;) {
+  unsigned end=y<11?11:28;
+  unsigned rows=end-y<3?end-y:3;
+  uint16_t *pixels=plot_buffer.ruler[y];
+  if(width<W) {
+   /* Pack the clipped region for Runtime's contiguous bitmap transfer. */
+   for(unsigned row=0;row<rows;row++)
+    for(unsigned x=0;x<width;x++)
+     plot_buffer.ruler[y+(row*width+x)/W][(row*width+x)%W]=plot_buffer.ruler[y+row][left+x];
+  }
+  RuntimeDisplayDraw d={.op=DISPLAY_BITMAP,.x=left,.y=93+y,
+    .data.bitmap={.pixels=pixels,.count=width*rows,.width=width,.height=rows,.stride=width}};
+  if(api->display_draw(&d,sizeof(d)))return;
+  y+=rows;
+  if(y==11)y=16;
+ }
+ ruler_position=position;
+}
+
+static void animate_ruler(const RuntimeApi *api)
+{
+ if(!ruler_valid || ruler_position==ruler_target)return;
+ /* Two low-pass stages retain momentum across new exposure samples. */
+ uint32_t now=api->millis(),elapsed=now-ruler_time;
+ ruler_time=now;
+ int goal=ruler_target*256;
+ if(elapsed>=240U)ruler_stage=ruler_q8=goal;
+ else while(elapsed) {
+  int dt=elapsed>4U?4:(int)elapsed;
+  ruler_stage+=(goal-ruler_stage)*dt/(32+dt);
+  ruler_q8+=(ruler_stage-ruler_q8)*dt/(32+dt);
+  elapsed-=dt;
+ }
+ int next=ruler_q8>=0?(ruler_q8+128)/256:(ruler_q8-128)/256;
+ if(next==ruler_target)ruler_stage=ruler_q8=goal;
+ if(next!=ruler_position)draw_ruler(api,next);
+}
+
+static void meter_number(const RuntimeApi *api,uint32_t now)
+{
+ if(!reading_changed(0,now))return;
+ int target=readings[0].shown;
+ if(target==INT32_MIN) {
+  ui_center_field(api,77,17,"--",0xffff,32,116);
+ } else {
+  int magnitude=target<0?-target:target;
+  int first=painted_ev==INT32_MIN;
+  int previous=first?0:painted_ev<0?-painted_ev:painted_ev;
+  /* Center the complete EV string. Reserve the width of digit 0 so
+   * the decimal point stays fixed when the fractional digit changes. */
+  static int digit_x;
+  int layout=first || previous/10!=magnitude/10 || (painted_ev<0)!=(target<0);
+  if(layout) {
+   char prefix[12],*p=prefix;
+   if(target<0)*p++='-';
+   p=number(p,magnitude/10);
+   *p++='.';*p=0;
+   unsigned width=0;
+   for(const char *c=prefix;*c;c++)
+    for(unsigned j=0;j<sizeof(ui_font_32)/sizeof(*ui_font_32);j++)
+     if(ui_font_32[j].code==(unsigned)*c){width+=ui_font_32[j].width;break;}
+   digit_x=19+(116-width-20)/2+width;
+   ui_field_aligned(api,19,17,prefix,0xffff,32,digit_x-19,2);
+   ui_rect(api,digit_x+20,17,135-digit_x-20,32,0);
+  }
+  if(layout || previous%10!=magnitude%10) {
+   char digit[2]={(char)('0'+magnitude%10),0};
+   ui_field(api,digit_x,17,digit,0xffff,32,20);
+  }
+ }
+ painted_ev=target;
+}
+
+static void meter_draw(const RuntimeApi *api)
+{
+ int target=meter_ev==INT32_MIN?INT32_MIN:meter_ev+meter_iso[iso_index].offset;
+ uint32_t now=api->millis();
+ set_reading(0,target,now,painted_iso!=iso_index);
+ meter_number(api,now);
+ if(painted_iso!=iso_index) {
+  ui_center_field(api,219,17,meter_iso[iso_index].name,UI_GOLD,32,98);
+  painted_iso=iso_index;
+ }
+ if(target < -30 || target>200) {
+  unsigned status=target==INT32_MIN?1000U:1001U;
+  if(painted_pair==status)return;
+  if(painted_pair<1000U)aperture_tick(api,painted_pair/32U,0);
+  painted_pair=status;
+  if(ruler_valid)ui_rect(api,0,93,320,30,0);
+  ruler_valid=0;
+  ui_rect(api,12,143,296,21,0);
+  ui_center_field(api,160,149,target==INT32_MIN?"等待有效信号":"超出量程",UI_GOLD,12,260);
+  return;
+ }
+ MeterPair pair=meter_recommend(target);
+ int changed=!ruler_valid || marked_shutter!=pair.shutter;
+ marked_shutter=pair.shutter;
+ if(!ruler_valid || ruler_position==ruler_target)ruler_time=now;
+ ruler_target=target*3;
+ if(!ruler_valid || ruler_target==ruler_position) {
+  ruler_stage=ruler_q8=ruler_target*256;
+  if(changed)draw_ruler(api,ruler_target);
+ }
+ ruler_valid=1;
+ unsigned key=pair.aperture*32U+pair.shutter;
+ if(painted_pair==key)return;
+ unsigned previous=painted_pair;
+ if(previous/32U!=pair.aperture) {
+  if(previous<1000U)aperture_tick(api,previous/32U,0);
+  aperture_tick(api,pair.aperture,1);
+ }
+ painted_pair=key;
+ char label[20];
+ meter_pair_label(label,pair);
+ if(previous>=1000U) {
+  ui_rect(api,12,143,296,21,0);
+  ui_center_field(api,60,148,"推荐",PAIR_INK,12,60);
+ }
+ ui_aa_field(api,91,143,label,PAIR_INK,20,138,1,PAIR_BG);
+ int slow=shutters[pair.shutter].tv<70;
+ if(previous>=1000U || slow!=(shutters[previous%32].tv<70))
+  ui_center_field(api,262,148,slow?"慢快门":"",UI_GOLD,12,60);
+}
+
+void meter_iso_change(const RuntimeApi *api,int reset)
+{
+ iso_index=reset?0:(iso_index+1)%(sizeof(meter_iso)/sizeof(*meter_iso));
+ meter_draw(api);
+}
+
+static int pending_ev;
+static void meter_sample(const RuntimeApi *api,int ev)
+{
+ /* Confirm only one-tenth fluctuations. Larger changes take effect immediately. */
+ if(ev!=INT32_MIN && meter_ev!=INT32_MIN && ev!=meter_ev &&
+    ev>=meter_ev-1 && ev<=meter_ev+1 && pending_ev!=ev) {
+  pending_ev=ev;
+  return;
+ }
+ pending_ev=INT32_MIN;
+ if(ev!=meter_ev){meter_ev=ev;meter_draw(api);}
+}
+
+static void meter_init(const RuntimeApi *api)
+{
+ reset_readings();
+ painted_ev=INT32_MIN;
+ painted_iso=painted_pair=UINT32_MAX;
+ meter_ev=INT32_MIN;
+ pending_ev=INT32_MIN;
+ ui_center_field(api,77,4,"测光 EV",UI_CYAN,12,110);
+ ui_center_field(api,219,4,"ISO",UI_GOLD,12,80);
+ ui_rect(api,148,8,1,35,UI_RULE);
+
+ ui_rect(api,18,55,98,1,UI_CYAN);
+ ui_rect(api,204,55,98,1,UI_GOLD);
+ ui_center_field(api,160,49,"光圈 F",UI_CYAN,12,80);
+ for(unsigned i=0;i<sizeof(apertures)/sizeof(*apertures);i++) {
+  int x=25+apertures[i].av*3;
+  aperture_tick(api,i,0);
+  if(i)ui_rect(api,x-15,86,1,5,0x3472);
+ }
+ ui_rect(api,12,91,296,2,UI_RULE);
+ ui_rect(api,18,132,284,1,UI_RULE);
+ meter_draw(api);
+}
+
+static void paint_meter_value(const RuntimeApi *api,unsigned column,int tenths)
+{
+ char label[16],*p=label;
+ if(tenths==INT32_MIN) {*p++='-';*p++='-';}
+ else {
+  if(tenths<0) {*p++='-';tenths=-tenths;}
+  p=number(p,(unsigned)tenths/10);
+  if(column!=2 && (column!=0 || tenths<10000)) {
+   *p++='.';
+   *p++=(char)('0'+tenths%10);
+  }
+ }
+ *p=0;
+ int center=46+76*(int)column;
+ if(ui_center_field(api,center,23,label,0xffff,20,74)==DISPLAY_INVALID)
+  ui_aa_field_height(api,center-37,23,label,0xffff,16,74,1,0,20);
+}
+
+static void meter_value(const RuntimeApi *api,unsigned column,int value)
+{
+ uint32_t now=api->millis();
+ set_reading(column,value,now,held || painting_page);
+ if(reading_changed(column,now))paint_meter_value(api,column,readings[column].shown);
+}
+
 void spectrum_display_metric(const RuntimeApi *api,uint32_t kind,const RuntimeSensorReading *f,int32_t error)
 {
  /* The measurement page uses XYZ-corrected TCS lux from the same COLOR
@@ -947,64 +1287,31 @@ void spectrum_display_metric(const RuntimeApi *api,uint32_t kind,const RuntimeSe
  }
  if(!display_input(kind,f,error))return;
  if(!ready || api->should_stop() || (!painting_page && api->key_pressed && api->key_pressed()))return;
- if(display_page==9 || display_page==8)return;
+ if(display_page==METER_PAGE) {
+  if(kind==RUNTIME_SENSOR_ILLUMINANCE) {
+   uint32_t ml=!error && f && f->count && !(f->flags&RUNTIME_SENSOR_SATURATED)?f->values[0]:0;
+   int ev=ml && ml!=UINT32_MAX?ev_tenths(ml):INT32_MIN;
+   meter_sample(api,ev);
+  }
+  return;
+ }
+ if(filter_page(display_page) || display_page==8)return;
  if(display_page==7) {if(kind==RUNTIME_SENSOR_COLOR)draw_quality(api,f,error);return;}
  if(display_page==5)return;
  if(display_page==4) {if(kind==RUNTIME_SENSOR_UV)draw_uv(api,f,error);return;}
  if(display_page==2) {if(kind==RUNTIME_SENSOR_COLOR)draw_color_debug(api,f,error);return;}
  if(display_page) {if(kind==RUNTIME_SENSOR_COLOR)draw_xy(api,f,error);return;}
- unsigned column;
- if(kind==RUNTIME_SENSOR_ILLUMINANCE)column=0;
- else if(kind==RUNTIME_SENSOR_COLOR)column=1;
- else return;
- char label[11],*p=label;const char *value=0;
- int refresh_cct=1;
- int valid=!error && f && f->count && !(f->flags&RUNTIME_SENSOR_SATURATED);
- uint32_t metric_now=api->millis?api->millis():f?f->timestamp_ms:0;
+ int valid=!error && f && !(f->flags&RUNTIME_SENSOR_SATURATED);
  if(kind==RUNTIME_SENSOR_ILLUMINANCE) {
-  if(valid && !replaying && display_lux_ready && (uint32_t)(metric_now-display_lux_stamp)<500U)return;
-  display_lux_ready=valid;display_lux_stamp=metric_now;
+  uint32_t ml=valid && f->count?f->values[0]:UINT32_MAX;
+  meter_value(api,0,ml==UINT32_MAX?INT32_MIN:(int)(ml/100+(ml%100>=50)));
+  meter_value(api,1,ml && ml!=UINT32_MAX?ev_tenths(ml):INT32_MIN);
+ } else if(kind==RUNTIME_SENSOR_COLOR) {
+  uint32_t kelvin=valid && f->count>=3?f->values[2]:0;
+  meter_value(api,2,kelvin && kelvin<100000?(int)kelvin*10:INT32_MIN);
+  int32_t ra=valid && f->count>=6?(int32_t)f->values[5]:-1;
+  meter_value(api,3,ra==-1 || ra < -1000000 || ra>1000000?INT32_MIN:(ra+(ra<0?-50:50))/100);
  }
- if(valid && kind==RUNTIME_SENSOR_ILLUMINANCE) {
-  uint32_t lux=f->values[0];
-   if(lux>=100000000U) {p=number(p,lux/1000000);*p++='.';*p++=(char)('0'+lux%1000000/100000);*p++='k';}
-   else {p=number(p,lux/1000);*p++='.';*p++=(char)('0'+lux%1000/100);}
- } else if(valid && kind==RUNTIME_SENSOR_COLOR && f->count>=3 && f->values[2] && f->values[2]<100000) {
-  uint32_t now=api->millis?api->millis():f->timestamp_ms;
-  if(!replaying && display_cct_ready && (uint32_t)(now-display_cct_stamp)<500U)refresh_cct=0;
-  if(refresh_cct) {
-   display_cct=display_cct_ready && !replaying?(display_cct*3U+f->values[2]*7U+5U)/10U:f->values[2];
-   display_cct_stamp=now;display_cct_ready=1;
-  }
-  p=number(p,display_cct);*p++='K';
- }
- if(p==label && !value) {
-  if(!error && f && (f->flags&RUNTIME_SENSOR_SATURATED))value="SAT";
-  else if(valid && kind==RUNTIME_SENSOR_COLOR)value=f->values[0] && f->values[1]?"N/A":"LOW";
-  else value="--";
- }
- if(value)while(*value)*p++=*value++;
- *p=0;
- if(kind==RUNTIME_SENSOR_COLOR && (!valid || !f || f->count<3 || !f->values[2] || f->values[2]>=100000))display_cct_ready=0;
- if(refresh_cct)(void)spectrum_metric_value(api,column,label);
- if(kind==RUNTIME_SENSOR_COLOR) {
-  int ra_valid=valid && f->count>=6 && f->values[5]!=UINT32_MAX;
-  if(ra_valid && !replaying && display_ra_ready && (uint32_t)(metric_now-display_ra_stamp)<500U)return;
-  display_ra_ready=ra_valid;display_ra_stamp=metric_now;
-  p=label;
-  if(valid && f->count>=6 && f->values[5]!=UINT32_MAX) {
-   int32_t ra=(int32_t)f->values[5];
-   if(ra<0 && ra>=-1000000) {*p++='-';ra=-ra;}
-   if(ra>=0 && ra<=1000000) {p=number(p,(uint32_t)ra/1000);*p++='.';*p++=(char)('0'+ra%1000/100);}
-  }
-  if(p==label) {
-   const char *reason=!error && f && (f->flags&RUNTIME_SENSOR_SATURATED)?"SAT":
-                      valid?(f->values[0] && f->values[1]?"N/A":"LOW"):"--";
-   while(*reason)*p++=*reason++;
-  }
-  *p=0;(void)spectrum_metric_value(api,2,label);
- }
-
 }
 /* Battery fills a temporary Runtime lease. Geometry uses a 4x4 subpixel grid. */
 static RuntimePowerReading battery_state;
@@ -1026,6 +1333,8 @@ void spectrum_display_power(const RuntimeApi *api,const RuntimePowerReading *r)
 {
  if(!ready || api->should_stop() || (api->key_pressed && api->key_pressed()))return;
  uint32_t now=api->millis?api->millis():0;
+ if(battery_known && r && r->flags==battery_state.flags &&
+    r->percentage==battery_state.percentage && !(r->flags&RUNTIME_POWER_CHARGING))return;
  int was_charging=battery_known && (battery_state.flags&RUNTIME_POWER_CHARGING);
  battery_known=r!=0;
  battery_state=r?*r:(RuntimePowerReading){0};
@@ -1033,9 +1342,29 @@ void spectrum_display_power(const RuntimeApi *api,const RuntimePowerReading *r)
  battery_frame=(uint32_t)(now-battery_epoch)/100;
  (void)draw_battery(api,battery_frame);
 }
+int spectrum_display_busy(void)
+{
+ if(!display_page && plot_moving)return 1;
+ if(display_page==METER_PAGE)return (ruler_valid && ruler_position!=ruler_target) || readings[0].shown!=readings[0].to;
+ for(unsigned i=0;i<5;i++)if(readings[i].shown!=INT32_MAX && readings[i].to!=readings[i].shown)return 1;
+ return 0;
+}
+
 void spectrum_display_animate(const RuntimeApi *api)
 {
- if(display_page==9 && ready && !api->should_stop() && !(api->key_pressed && api->key_pressed()))glass_poll(api);
+ if(!ready || api->should_stop() || (api->key_pressed && api->key_pressed()))return;
+ uint32_t now=api->millis();
+ if(now-last_motion>=(display_page==METER_PAGE?10U:16U)) {
+  last_motion=now;
+  if(display_page==METER_PAGE){animate_ruler(api);meter_number(api,now);}
+  else if(filter_page(display_page))glass_animate_values(api,now);
+  else if(!display_page) {
+   for(unsigned i=0;i<4;i++)
+    if(reading_changed(i,now))paint_meter_value(api,i,readings[i].shown);
+  }
+ }
+ if(!display_page && plot_moving && now-plot_last>=38U)animate_plot(api,now);
+ if(filter_page(display_page))glass_poll(api);
  if(display_page==8){plant_draw(api);return;}
  if(display_page==7 && ready && !api->should_stop() && !(api->key_pressed && api->key_pressed())) {
   quality_refresh(api,0);
@@ -1043,8 +1372,7 @@ void spectrum_display_animate(const RuntimeApi *api)
  if(display_page==5 && !(api->key_pressed && api->key_pressed())) {
   draw_flicker(api);draw_flicker_stats(api);
  }
- if(!ready || !battery_known || !(battery_state.flags&RUNTIME_POWER_CHARGING) || !api->millis ||
-    api->should_stop() || (api->key_pressed && api->key_pressed()))return;
+ if(!battery_known || !(battery_state.flags&RUNTIME_POWER_CHARGING))return;
  uint32_t phase=(uint32_t)(api->millis()-battery_epoch)/100;
  if(phase==battery_frame)return;
  if(!draw_battery(api,phase))battery_frame=phase;
@@ -1075,16 +1403,6 @@ static inline __attribute__((always_inline)) uint16_t blend(uint16_t bg,uint16_t
  unsigned b=(b0*256+8192+((int)(fg&31)-(int)b0)*(int)alpha)>>8;
  r-=32;g-=64;b-=32;
  return (uint16_t)((r<<11)|(g<<5)|b);
-}
-/* Monotone cubic Hermite: limit tangents so sparse bands cannot overshoot
- * either endpoint. Coordinates/heights are Q8; no heap, float or libm. */
-static int tangent(int left,int right)
-{
- if(!left || !right || (left<0)!=(right<0))return 0;
- int a=left<0?-left:left,b=right<0?-right:right;
- int m=(a+b)/2,limit=3*(a<b?a:b);
- if(m>limit)m=limit;
- return left<0?-m:m;
 }
 static unsigned isqrt(unsigned n)
 {
@@ -1120,7 +1438,7 @@ static int cnn_endpoint(int first,int second)
 static void prepare_cnn_curve(void)
 {
  int level[51],slope[50],m[51];
- for(unsigned i=0;i<51;i++)level[i]=cnn_peak?(int)(cnn_frame.values[i*8]*((H-10)*256U)/cnn_peak):0;
+ for(unsigned i=0;i<51;i++)level[i]=plot_shown[i];
  for(unsigned i=0;i<50;i++)slope[i]=(level[i+1]-level[i])/8;
  m[0]=cnn_endpoint(slope[0],slope[1]);m[50]=cnn_endpoint(slope[49],slope[48]);
  for(unsigned i=1;i<51-1;i++)m[i]=cnn_tangent(slope[i-1],slope[i]);
@@ -1130,7 +1448,6 @@ static void prepare_cnn_curve(void)
 }
 static uint16_t curve_sample(int s)
 {
- if(cnn_geometry) {
   int x=((2*s+1-AA)*400*128)/(AA*(W-1));if(x<0)x=0;if(x>400*256)x=400*256;
   unsigned i=(unsigned)x/2048;if(i>49)i=49;
   int t=(x-(int)i*2048)*2;
@@ -1140,21 +1457,6 @@ static uint16_t curve_sample(int s)
   if(v<low)v=low;
   if(v>high)v=high;
   return (uint16_t)((H-1)*256-v);
- }
-
- int wave=380*256+((2*s+1-AA)*(int)(plot_end_nm-380)*128)/(AA*(W-1));
- if(wave<380*256)wave=380*256;
- if(wave>(int)plot_end_nm*256)wave=(int)plot_end_nm*256;
- unsigned i=0;
- while(i+1<knot_count && wave>plot_nm[i+1]*256)i++;
- int t=(wave-plot_nm[i]*256)*16/(plot_nm[i+1]-plot_nm[i]);
- const CurveSegment *c=&curve[i];
- int v=(((c->a*t/4096+c->b)*t/4096+c->c)*t/4096)+c->d;
- int end=curve[i].a+curve[i].b+curve[i].c+curve[i].d;
- int low=c->d<end?c->d:end,high=c->d>end?c->d:end;
- if(v<low)v=low;
- if(v>high)v=high;
- return (uint16_t)((H-1)*256-v);
 }
 static void include(int value,int *lo,int *hi)
 {
@@ -1204,7 +1506,7 @@ static __attribute__((noinline)) int prepare_stroke(const RuntimeApi *api)
    * already contains exactly their [center-256,center+256] interval. */
   if(!dy)continue;
   /* Extra precision matters near horizontal joins: a segment is only
-   * 1/8px long, so rounding its length to Q8 visibly jitters its normal. */
+   * 1/4px long, so rounding its length to Q8 visibly jitters its normal. */
   int nx,ny;
   unsigned magnitude=(unsigned)(dy<0?-dy:dy),slot=magnitude%64;
   if(normals[slot].slope==(int)magnitude) {
@@ -1278,16 +1580,19 @@ static void coverage(unsigned x,int y,const uint16_t center[AA],unsigned *fill,u
 }
 static void init_page(const RuntimeApi *api,int replay)
 {
- ui_language=app_preferences(api).language;
+ ui_language=0;
  ready=0;
+ live_count=0;plot_moving=plot_active=0;
  perf=(RenderPerf){0};
  if(!(api->capabilities&RUNTIME_CAP_DISPLAY) || !api->display_draw || !api->display_get_info || !api->display_fill ||
     !api->display_stream_begin || !api->display_stream_acquire || !api->display_stream_submit || !api->display_stream_end)return;
  RuntimeDisplayInfo info;
  if(api->display_get_info(&info,sizeof(info)) || info.width!=W || info.height!=172)return;
  if(api->display_fill(0))return;
+ reset_readings();
  flicker_seen=0;flicker_frequency=0;flicker_stamp=0;
- if(display_page==9){held=0;ready=1;glass_panel_stage=-1;glass_render(api);(void)draw_battery(api,0);return;}
+ if(display_page==METER_PAGE){held=0;ready=1;meter_init(api);(void)draw_battery(api,0);return;}
+ if(filter_page(display_page)){held=0;ready=1;glass_panel_stage=-1;glass_render(api);(void)draw_battery(api,0);return;}
  if(display_page==8){ready=1;plant_init(api);return;}
  if(display_page==7) {
   quality_painted=0;
@@ -1335,29 +1640,25 @@ static void init_page(const RuntimeApi *api,int replay)
   if(draw_battery(api,0))return;
   ready=1;if(!replay)draw_xy(api,0,RUNTIME_SENSOR_UNAVAILABLE);return;
  }
- static const char *const headings[]={"LUX","CCT","CRI"};
- for(unsigned i=0;i<3;i++) {
-  if(text(api,METRIC_X(i),METRIC_TITLE_Y,headings[i],0x9cf3) ||
-     (!replay && spectrum_metric_value(api,i,"--")))return;
+ draw_wavelength_axis(api);
+ static const char *const names[]={"照度 lx","曝光 EV100","色温 K","显色 Ra"};
+ for(unsigned i=0;i<4;i++) {
+  ui_center_field(api,i==3?244:46+76*(int)i,6,names[i],metric_colors[i],12,i==3?54:74);
+  ui_rect(api,16+76*i,45,60,2,metric_colors[i]);
+  meter_value(api,i,INT32_MIN);
  }
  battery_known=0;battery_state=(RuntimePowerReading){0};battery_epoch=battery_frame=0;
  if(draw_battery(api,0))return;
- int calibrated=use_calibrated_spectrum(api);
- plot_end_nm=calibrated?780:900;plot_uncalibrated=0;
- if(text(api,12,152,"380 nm",0xffff) || text(api,266,152,calibrated?"780 nm":"900 nm",0xffff) ||
-    text(api,112,152,calibrated?(held?"HOLD SPD REL":"SPD REL     "):
-         held?(show_f5?"HOLD/F5 ON":"HOLD/F5 OFF"):(show_f5?"RAW / F5 ON":"RAW / F5 OFF"),0x9cf3))return;
- for(unsigned x=0;x<W;x++)palette[x]=color(380+x*(plot_end_nm-380)/(W-1));
+ draw_hold_marker(api);
+ for(unsigned x=0;x<W;x++)palette[x]=color(380+x*(780-380)/(W-1));
  ready=1;if(!replay)spectrum_display_update(api,0,RUNTIME_SENSOR_UNAVAILABLE);
 }
 void spectrum_display_init(const RuntimeApi *api,unsigned page)
 {
- display_cct_ready=0;
- display_lux_ready=display_ra_ready=0;
  spectrum_hold_cancel();
  held=replaying=0;
  for(unsigned i=0;i<6;i++)held_errors[i]=RUNTIME_SENSOR_UNAVAILABLE;
- if(page==9)glass_clear(api);
+ if(filter_page(page))glass_clear(api);
  display_page=page;
  init_page(api,0);
 }
@@ -1366,58 +1667,48 @@ void spectrum_display_update(const RuntimeApi *api,const RuntimeSensorReading *f
  if(!display_input(RUNTIME_SENSOR_SPECTRAL,frame,error))return;
  if(!ready || api->should_stop() || (!painting_page && api->key_pressed && api->key_pressed()))return;
  if(display_page)return;
- uint32_t started=perf_now(api),raster_ms=0,transfer_ms=0;
- uint32_t values[14]={0},peak=0;
- int calibrated=use_calibrated_spectrum(api),uncalibrated=0;
- unsigned count=1;plot_nm[0]=380;
- cnn_geometry=0;
- if(calibrated && !error && frame && frame->count==18) {
+ if(frame && (frame->flags&RUNTIME_SENSOR_SATURATED))error=RUNTIME_SENSOR_UNAVAILABLE;
+ uint32_t peak=0;
+ if(!error && frame && frame->count==18 && (api->capabilities&RUNTIME_CAP_SPECTRAL)) {
   int loaded=cnn_load(api,frame);
-  if(loaded<0)return; /* Wait for a coherent raw/CNN snapshot, not a stale plot. */
-  if(!loaded){calibrated=0;uncalibrated=1;}
-  else {cnn_geometry=1;for(unsigned i=0;i<401;i++)if(cnn_frame.values[i]>peak)peak=cnn_frame.values[i];cnn_peak=peak;}
- }
- if(draw_blue_ratio(api,cnn_geometry))return;
- unsigned end_nm=calibrated?780:900;
- if(end_nm!=plot_end_nm || uncalibrated!=plot_uncalibrated) {
-  plot_end_nm=end_nm;plot_uncalibrated=uncalibrated;
-  if(text(api,266,152,calibrated?"780 nm":"900 nm",0xffff))return;
-  for(unsigned x=0;x<W;x++)palette[x]=color(380+x*(plot_end_nm-380)/(W-1));
-  draw_hold_marker(api);
- }
- if(calibrated) {
-  count=11;
-  for(unsigned i=0;i<12;i++)plot_nm[i]=(uint16_t)(380+i*400/11);
-  for(unsigned i=0;i<12;i++)if(values[i]>peak)peak=values[i];
- } else for(unsigned i=0;i<12;i++) {
-  if(channel[i]==15 && !show_f5)continue;
-  plot_nm[count]=nm[i+1];
-  if(!error && frame && frame->count==18) {
-   values[count]=frame->values[channel[i]]>65535U?65535U:frame->values[channel[i]];
-   if(values[count]>peak)peak=values[count];
-  }
-  count++;
- }
- if(!calibrated && replaying && hold_collecting && hold_window_ready) {
-  for(unsigned i=0;i<12;i++) {
-   if(channel[i]==15 && !show_f5)continue;
-   uint32_t maximum=(uint32_t)hold_channels[channel[i]].max;
-   if(maximum>peak)peak=maximum;
+  if(loaded<0)return;
+  if(loaded) {
+   for(unsigned i=0;i<RUNTIME_SPECTRUM_POINTS;i+=8)
+    if(cnn_frame.values[i]>peak)peak=cnn_frame.values[i];
   }
  }
- if(!calibrated)plot_nm[count]=900;
- knot_count=count;
- int level[14],slope[13],m[14]={0};
- for(unsigned i=0;i<=count;i++)level[i]=peak?(int)(values[i]*((H-10)*256U)/peak):0;
- for(unsigned i=0;i<count;i++)slope[i]=(level[i+1]-level[i])/(plot_nm[i+1]-plot_nm[i]);
- for(unsigned i=1;i<count;i++)m[i]=tangent(slope[i-1],slope[i]);
- for(unsigned i=0;i<count;i++) {
-  int span=plot_nm[i+1]-plot_nm[i];
-  curve[i]=(CurveSegment){
-   2*level[i]-2*level[i+1]+span*(m[i]+m[i+1]),
-   -3*level[i]+3*level[i+1]-span*(2*m[i]+m[i+1]),span*m[i],level[i]};
+ if(!peak || held)live_count=0;
+ uint32_t now=api->millis();
+ int difference=0;
+ for(unsigned i=0;i<51;i++) {
+  plot_from[i]=plot_shown[i];
+  plot_to[i]=peak?(uint16_t)(cnn_frame.values[i*8]*((H-10)*256U)/peak):0;
+  int delta=(int)plot_to[i]-plot_from[i];
+  if(delta<0)delta=-delta;
+  if(delta>difference)difference=delta;
  }
- if(cnn_geometry)prepare_cnn_curve();
+ /* Avoid additional refreshes for subpixel noise or a locked reading. */
+ if(peak && plot_active && !held && !painting_page && difference<64 &&
+    battery_known && !(battery_state.flags&RUNTIME_POWER_USB) && now-plot_last<900U) {
+  plot_moving=0;
+  return;
+ }
+ plot_moving=peak && plot_active && !held && !painting_page && difference>=512;
+ plot_active=peak!=0;
+ plot_since=now;
+ animate_plot(api,now);
+}
+
+static void animate_plot(const RuntimeApi *api,uint32_t now)
+{
+ uint32_t started=perf_now(api),raster_ms=0,transfer_ms=0;
+ plot_last=now;
+ int fraction=plot_moving?smooth_fraction(now-plot_since+36U,150):256;
+ if(fraction==256)plot_moving=0;
+ for(unsigned i=0;i<51;i++)
+  plot_shown[i]=plot_from[i]+((int)plot_to[i]-plot_from[i])*fraction/256;
+ int peak=plot_active;
+ if(peak)prepare_cnn_curve();
  if(peak && !prepare_stroke(api))return;
  uint32_t geometry_ms=perf_now(api)-started;
  uint32_t raster_start=perf_now(api);
@@ -1425,7 +1716,7 @@ void spectrum_display_update(const RuntimeApi *api,const RuntimeSensorReading *f
  uint16_t highlight[W];
  uint8_t opacity[H];
  for(unsigned x=0;x<W;x++)highlight[x]=blend(palette[x],0xffff,100);
- for(unsigned y=0;y<H;y++)opacity[y]=(uint8_t)(24+((H-1-y)*80/(H-1)));
+ for(unsigned y=0;y<H;y++)opacity[y]=(uint8_t)(28+((H-1-y)*108/(H-1)));
  RuntimeDisplayRegion region={.y=TOP,.width=W,.height=H};
  uint32_t transfer_start=perf_now(api);
  if(api->display_stream_begin(&region,sizeof(region)))return;
@@ -1437,13 +1728,16 @@ void spectrum_display_update(const RuntimeApi *api,const RuntimeSensorReading *f
   if(api->display_stream_acquire(&buffer,sizeof(buffer)))goto spectrum_done;
   uint16_t *tile=buffer.pixels;
   unsigned rows=buffer.rows;
+  if(rows>H-y)rows=H-y;
+  if(!rows || buffer.stride!=W || buffer.count<rows*W)goto spectrum_done;
   for(unsigned x=0;x<W;x++) {
    const uint16_t *center=stroke_center+x*AA;
    uint16_t foreground=palette[x];
-   int grid_column=x%80==0;
+   unsigned axis_x=x<W/2?x:x+1;
+   int grid_column=axis_x%(2*TICK_WIDTH)==TICK_WIDTH;
    for(unsigned row=0;row<rows;row++) {
    unsigned py=y+row;
-   uint16_t pixel=(py%24==0 || grid_column)?0x2104:0;
+   uint16_t pixel=(py%22==0 || grid_column)?0x18e4:0x0021;
    if(peak) {
     int top=(int)py*256-128,bottom=top+256;
     if(top>=stroke_bottom[x])pixel=blend(pixel,foreground,opacity[py]);
@@ -1717,7 +2011,7 @@ static void draw_xy(const RuntimeApi *api,const RuntimeSensorReading *f,int32_t 
 }
 void spectrum_display_show(const RuntimeApi *api,unsigned page)
 {
- if(page==9 && display_page!=9)glass_clear(api);
+ if(filter_page(page) && page!=(unsigned)display_page)glass_clear(api);
  if(page==8 || display_page==8 || page==5 || display_page==5 || (page==7 && display_page!=7) || (!page && display_page))held=0;
  display_page=page;
  int replay=held || (api->version>=0x10005 &&
@@ -1745,56 +2039,13 @@ void spectrum_display_show(const RuntimeApi *api,unsigned page)
  if(!api->should_stop() && held && display_page)(void)text(api,display_page==7?202:display_page==1?180:252,(display_page==2 || display_page==7)?6:154,"HOLD",0xffe0);
 }
 
-/* Cache status for the HOLD footer; never scan Flash in the animation loop. */
-static uint32_t log_seconds,log_checked_at;
-static int log_status_known;
-static void record_duration(const RuntimeApi *api,char label[25])
-{
- uint32_t now=api->millis();
- if(!log_status_known || (uint32_t)(now-log_checked_at)>=2000U) {
-  if(api->version>=0x10017 && api->size>=offsetof(RuntimeApi,recorder_control)+sizeof(api->recorder_control) && api->recorder_control) {
-   RuntimeRecorderRequest r={.op=RECORDER_STATUS};RuntimeRecorderResponse out={0};
-   int e=api->recorder_control(&r,sizeof(r),&out,sizeof(out));
-   if(!e){log_seconds=out.retention_seconds;log_status_known=1;}
-  }
-  log_checked_at=now;
- }
- char *p=label;
- const char *prefix=!held?"SPD LOG~":hold_mode==HOLD_MAX?"MAX LOG~":hold_mode==HOLD_MIN?"MIN LOG~":"AVG LOG~";
- while(*prefix)*p++=*prefix++;
- if(!log_status_known){*p++='-';*p++='-';}
- else if(log_seconds>=86400U) {
-  p=number(p,log_seconds/86400U);*p++='d';
-  p=number(p,(log_seconds/3600U)%24);*p++='h';
- } else {p=number(p,log_seconds/3600U);*p++='h';p=number(p,(log_seconds/60U)%60);*p++='m';}
- *p=0;
-}
 static void draw_hold_marker(const RuntimeApi *api)
 {
- if(!ready)return;
- if(!display_page) {
-  char duration[25];
-  const char *label=plot_uncalibrated?"RAW UNCAL   ":use_calibrated_spectrum(api)?"SPD REL     ":show_f5?"RAW / F5 ON ":"RAW / F5 OFF";
-  if(held) {
-   if(hold_collecting && !hold_window_ready)
-    label=hold_marker_visible?"HOLD STILL  ":"            ";
-   else if(api->version>=0x10017 && api->recorder_control) {
-    record_duration(api,duration);label=duration;
-   } else label=hold_mode==HOLD_MAX?"HOLD MAX    ":hold_mode==HOLD_MIN?"HOLD MIN    ":"HOLD AVG    ";
-  }
-  if(held && plot_uncalibrated && (!hold_collecting || hold_window_ready))label="HOLD RAW    ";
-  /* Clear the center only; keep wavelength endpoints visible. */
-  if(!held && !plot_uncalibrated && api->version>=0x10017 && api->recorder_control) {record_duration(api,duration);label=duration;}
-  if(api->version>=0x10017 && api->recorder_control) {
-   char footer[26];unsigned n=0;
-   while(label[n] && n<25){footer[n]=label[n];n++;}
-   while(n<25)footer[n++]=' ';
-   footer[n]=0;
-   (void)text(api,106,152,footer,held?0xffe0:0x9cf3);
-  } else (void)text(api,112,152,label,held?0xffe0:0x9cf3);
- }
- else if(held)
-  (void)text(api,display_page==7?202:display_page==1?180:252,(display_page==2 || display_page==7)?6:154,"HOLD",0xffe0);
+ if(display_page)return;
+ const char *status="实时";
+ if(held)status=hold_collecting && !hold_window_ready?"采样中":
+                 hold_mode==HOLD_MAX?"最大值":hold_mode==HOLD_MIN?"最小值":"平均值";
+ ui_center_field(api,160,156,held?status:"波长 nm   AVG 1s",held?UI_GOLD:UI_MUTED,12,144);
 }
 
 static void hold_add(HoldStat *stat,int64_t value)
@@ -1871,8 +2122,6 @@ static void draw_hold_result(const RuntimeApi *api)
 
 void spectrum_hold_poll(const RuntimeApi *api,uint32_t now)
 {
- if((!held || hold_window_ready) && api->version>=0x10017 &&
-    (uint32_t)(now-log_checked_at)>=2000U)draw_hold_marker(api);
  if(!hold_collecting || hold_window_ready)return;
  RuntimeSettings preferences=app_preferences(api);
  if(api->version>=0x10005 &&
@@ -1914,38 +2163,14 @@ int spectrum_hold_cycle(const RuntimeApi *api)
  return 1;
 }
 
-void spectrum_display_toggle_f5(const RuntimeApi *api)
-{
- if(api->capabilities&RUNTIME_CAP_SPECTRAL) {
-  if(!raw_spectrum) {raw_spectrum=1;show_f5=0;}
-  else if(!show_f5)show_f5=1;
-  else {raw_spectrum=0;show_f5=0;}
-  if(!display_page)spectrum_display_show(api,0);
-  return;
- }
- show_f5=!show_f5;
- if(display_page)return;
- draw_hold_marker(api);
- RuntimeSensorReading frame;
- int32_t e;
- if(held) {frame=held_frames[0];e=held_errors[0];}
- else if(api->version>=0x10005 &&
-    api->size>=offsetof(RuntimeApi,sensor_cached)+sizeof(api->sensor_cached) && api->sensor_cached)
-  e=api->sensor_cached(RUNTIME_SENSOR_SPECTRAL,&frame,sizeof(frame));
- else return;
- replaying=held;
- spectrum_display_update(api,e?0:&frame,e);
- replaying=0;
-}
-
 void spectrum_display_glass_reference(const RuntimeApi *api)
-{if(display_page==9)glass_reset(api);}
+{if(filter_page(display_page))glass_reset(api);}
 
 void spectrum_display_toggle_hold(const RuntimeApi *api)
 {
- if(display_page==9){glass_click(api);return;}
+ if(filter_page(display_page)){glass_click(api);return;}
+ if(display_page==METER_PAGE){meter_iso_change(api,0);return;}
  if(display_page==8){held=!held;(void)text(api,100,3,held?"HOLD":"    ",0xffe0);return;}
- log_status_known=0;
  if(!display_page && held) {
   spectrum_hold_cancel();
   held=0;
