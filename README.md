@@ -1,3 +1,5 @@
+> **后续维护已迁至团队仓库。** [前往 catxuan-design/tinySpec](https://github.com/catxuan-design/tinySpec)
+
 # tinySpec SDK
 
 本仓库包含完整 hello App 源码、公共 SDK、主机客户端、最小示例和匹配的 Runtime 二进制；不包含 Runtime/IAP 实现。由完整工程的 `make sdk-export` 生成。
