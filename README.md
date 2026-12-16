@@ -1,8 +1,16 @@
 # tinySpec SDK
 
-本仓库包含完整 hello App 源码、公共 SDK、主机客户端、最小示例和匹配的 Runtime 二进制；不包含 Runtime/IAP 实现。由完整工程的 `make sdk-export` 生成。
-
 ## catxuan v.118
+
+| 光谱分析 | 玻璃及滤镜 |
+| --- | --- |
+| ![catxuan v.118 光谱分析](Docs/images/catxuan-v118-spectrum.png) | ![catxuan v.118 玻璃及滤镜](Docs/images/catxuan-v118-glass.png) |
+| **UV 截止（已锁定）** | **测光表** |
+| ![catxuan v.118 UV 截止锁定状态](Docs/images/catxuan-v118-uv.png) | ![catxuan v.118 测光表](Docs/images/catxuan-v118-meter.png) |
+
+*以上画面由 catxuan v.118 固件界面代码渲染，使用模拟读数，并非实机测量截图。*
+
+本仓库包含完整 hello App 源码、公共 SDK、主机客户端、最小示例和匹配的 Runtime 二进制；不包含 Runtime/IAP 实现。由完整工程的 `make sdk-export` 生成。
 
 适配 **tinySpec C3 / Runtime r6**。长按依次切换以下模式，冷启动恢复上次保存的页面。
 
@@ -12,16 +20,6 @@
 | 玻璃及滤镜 | 捕获参考光源后对照查看透射曲线；锁定时曲线和数值一起冻结。 |
 | UV 截止 | LTR390 测宽带 UV，395 和 410 nm 由光谱估算。锁定时冻结读数与条形指示，并在顶部显示黄色「已锁定」；再次单击恢复实时。 |
 | 测光表 | EV、快门标尺和推荐组合随读数及 ISO 变化刷新，支持显示 0.1 EV 的更新；推荐光圈和快门的绿色刻线加宽至 7 像素。 |
-
-### v.116 界面参考
-
-| 光谱分析 | 玻璃及滤镜 |
-| --- | --- |
-| ![catxuan v.116 光谱分析界面](Docs/images/catxuan-v116-spectrum-smooth.png) | ![catxuan v.116 玻璃及滤镜界面](Docs/images/catxuan-v116-glass-smooth.png) |
-| **UV 截止** | **测光表** |
-| ![catxuan v.116 UV 截止界面](Docs/images/v116-uv.png) | ![catxuan v.116 测光表界面](Docs/images/v116-meter.png) |
-
-*截图来自 catxuan v.116 开发测试的画面输出，显示的是测试读数，并非实机测量结果。*
 
 ## 版本升级记录
 
