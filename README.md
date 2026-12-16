@@ -32,6 +32,14 @@
 
 同一功能的试验版和迭代细节见 [开发历史版本.md](开发历史版本.md)。
 
+## Windows USB 刷机
+
+[下载 catxuan v.118 便携刷机工具（Windows x64 ZIP）](https://github.com/ezmini/tinySpec/releases/tag/catxuan-v118-winflash)
+
+完整解压后双击 **Flash-TinySpec.cmd**，选择 USB 串口，核对版本后输入 **FLASH**。包内带中文版 v.118 应用和运行环境，无需另装 Python。工具仅替换已能正常启动 Runtime 的 tinySpec C3 的 App，不写 Runtime、IAP 或校准区，也不支持空板。发布包通过离线自检和模拟刷写流程测试，尚未实机试刷。
+
+从已有的 XAPP 重新打包见 [Windows 打包脚本](tools/winflash/build.ps1)，需 PowerShell 7.2 及同次构建输出的 package.json。
+
 ## 安装与开发
 
 ```sh

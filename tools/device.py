@@ -1,6 +1,5 @@
 """Exclusive USB management. No control-line resets for queries or mode changes."""
 import contextlib
-import fcntl
 import hashlib
 import json
 import os
@@ -13,6 +12,21 @@ import time
 import zlib
 from wire import Parser,encode
 from app_pack import HEADER,header_valid
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+def lock_port(file):
+    if os.name == "nt":
+        file.seek(0)
+        try:
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as error:
+            raise BlockingIOError("Serial port lock is unavailable") from error
+    else:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 TCS_CHANNELS = 'F1 F2 FZ F3 F4 FY F5 FXL F6 F7 F8 NIR VIS'.split()
 TCS_FACTOR_ONE = 65536
@@ -79,8 +93,8 @@ class Client:
         # Same identity shares a lock across USB re-enumeration and command types.
         key=self.serial_id or self.port.replace('/dev/cu.','/dev/tty.')
         lock_name='tinyspec-port-'+hashlib.sha256(key.encode()).hexdigest()[:20]+'.lock'
-        self.lock=open(Path(tempfile.gettempdir())/lock_name,'w')
-        try: fcntl.flock(self.lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        self.lock=open(Path(tempfile.gettempdir())/lock_name,'a+b')
+        try: lock_port(self.lock)
         except BlockingIOError: self.lock.close(); raise ValueError(f'Port busy: {self.port}')
         self.parser=Parser()
         try:
@@ -111,7 +125,7 @@ class Client:
         s=serial_class(port=None,baudrate=int(self.a.baud),timeout=0.1,write_timeout=5,exclusive=True)
         s.dtr=False; s.rts=False; s.port=self.port; s.open()
         try:
-            if getattr(self,'native_usb',False):
+            if getattr(self,'native_usb',False) and os.name != 'nt':
                 # Do not drop control lines when the last POSIX handle closes.
                 import termios
                 attrs=termios.tcgetattr(s.fileno())
