@@ -138,13 +138,15 @@ static int cnn_load(const RuntimeApi *api,const RuntimeSensorReading *frame)
 static void draw_hold_marker(const RuntimeApi *);
 static void draw_xy(const RuntimeApi *,const RuntimeSensorReading *,int32_t);
 static uint16_t palette[W];
+enum { LCD_HEIGHT=172, RULER_Y=93, RULER_HEIGHT=28,
+       SPECTRUM_NUMBER_FRAME_MS=120 };
 /* Four horizontal samples, analytically integrated over each pixel's height.
  * Bounded App-owned storage; no large supersampled framebuffer. */
 /* Overlay the meter strip with curve storage. Glass needs 2 x 188 x 4 samples. */
 _Static_assert(W*5>=188*8 && W*5>=W*AA,"Curve workspace too small");
 static union {
  struct { uint16_t lo[W*5],hi[W*5],center[W*5]; } spectrum;
- uint16_t ruler[30][W];
+ uint16_t ruler[RULER_HEIGHT][W];
 } plot_buffer;
 #define stroke_lo plot_buffer.spectrum.lo
 #define stroke_hi plot_buffer.spectrum.hi
@@ -219,20 +221,40 @@ static int ui_aa_field_height(const RuntimeApi *api,int x,int y,const char *s,ui
   unsigned b=((color&31)*a+(background&31)*(15-a)+7)/15;
   shades[a]=(uint16_t)((r<<11)|(g<<5)|b);
  }
- /* Pack narrow fields into fewer synchronous transfers at the same stack cost. */
- unsigned capacity=592/width;
- for(unsigned row=0;row<height;row+=capacity) {
-  if(api->should_stop())return DISPLAY_STOPPED;
-  unsigned rows=height-row<capacity?height-row:capacity;
-  uint16_t pixels[592];
-  for(unsigned i=0;i<width*rows;i++)pixels[i]=background;
+ /* Keep each large opaque field in one display region. Clipped fields
+  * and App-owned canvases still use synchronous bitmaps. */
+ uint16_t tile[592];
+ unsigned capacity=sizeof(tile)/sizeof(*tile)/width;
+ int stream=height>capacity && x>=0 && y>=0 && x+(int)width<=W &&
+            y+(int)height<=LCD_HEIGHT && api->display_stream_begin;
+ if(stream) {
+  RuntimeDisplayRegion region={.x=x,.y=y,.width=width,.height=height};
+  int result=api->display_stream_begin(&region,sizeof(region));
+  if(result)return result;
+ }
+ int result=0;
+ for(unsigned row=0;row<height;) {
+  if(api->should_stop()){result=DISPLAY_STOPPED;break;}
+  unsigned rows=height-row,stride=width;
+  uint16_t *pixels=tile;
+  RuntimeDisplayBuffer buffer;
+  if(stream) {
+   result=api->display_stream_acquire(&buffer,sizeof(buffer));
+   if(result)break;
+   if(rows>buffer.rows)rows=buffer.rows;
+   stride=buffer.stride;
+   if(!rows || stride<width || buffer.count<rows*stride){result=DISPLAY_INVALID;break;}
+   pixels=buffer.pixels;
+  } else if(rows>capacity)rows=capacity;
+  for(unsigned dy=0;dy<rows;dy++)
+   for(unsigned dx=0;dx<width;dx++)pixels[dy*stride+dx]=background;
   unsigned offset=centered==2?width-natural:centered?(width-natural)/2:0;
   for(unsigned k=0;k<length;k++) {
    if(chinese[k]) {
     const UiGlyph *g=chinese[k];
     for(unsigned dy=0;dy<rows;dy++)for(unsigned col=0;col<g->width;col++) {
      unsigned bit=(row+dy)*g->width+col;
-     if(row+dy<12 && (g->bits[bit/8]&(0x80U>>(bit%8))))pixels[dy*width+offset+col]=color;
+     if(row+dy<12 && (g->bits[bit/8]&(0x80U>>(bit%8))))pixels[dy*stride+offset+col]=color;
     }
     offset+=g->width;continue;
    }
@@ -244,18 +266,27 @@ static int ui_aa_field_height(const RuntimeApi *api,int x,int y,const char *s,ui
       unsigned run=ui_aa_coverage[cursor[k]++];
       remaining[k]=(run>>4)+1;alpha[k]=run&15;
      }
-     pixels[dy*width+offset+g->left+col]=shades[alpha[k]];
+     pixels[dy*stride+offset+g->left+col]=shades[alpha[k]];
      remaining[k]--;
     }
    }
    offset+=g->width;
   }
 
-  RuntimeDisplayDraw d={.op=DISPLAY_BITMAP,.x=x,.y=y+(int)row,
-   .data.bitmap={.pixels=pixels,.count=width*rows,.width=width,.height=rows,.stride=width}};
-  int result=api->display_draw(&d,sizeof(d));if(result)return result;
+  if(stream)result=api->display_stream_submit(buffer.token,rows);
+  else {
+   RuntimeDisplayDraw d={.op=DISPLAY_BITMAP,.x=x,.y=y+(int)row,
+    .data.bitmap={.pixels=pixels,.count=width*rows,.width=width,.height=rows,.stride=width}};
+   result=api->display_draw(&d,sizeof(d));
+  }
+  if(result)break;
+  row+=rows;
  }
- return 0;
+ if(stream) {
+  int drained=api->display_stream_end();
+  if(!result)result=drained;
+ }
+ return result;
 }
 static int ui_aa_field(const RuntimeApi *api,int x,int y,const char *s,uint16_t color,unsigned size,unsigned field_width,int centered,uint16_t background)
 {return ui_aa_field_height(api,x,y,s,color,size,field_width,centered,background,0);}
@@ -333,7 +364,17 @@ static int reading_changed(unsigned i,uint32_t now)
 {
  UiReading *r=&readings[i];
  if(r->shown==r->to)return 0;
- unsigned duration=display_page==METER_PAGE?108U:160U;
+ if(!display_page) {
+  if(r->from==r->to)r->shown=r->to;
+  else {
+   /* Smooth the displayed value once per frame, independent of sensor cadence. */
+   int delta=r->to-r->shown;
+   int step=delta/3;
+   r->shown+=step?step:(delta>0?1:-1);
+  }
+  return 1;
+ }
+ unsigned duration=160U;
  uint32_t elapsed=now-r->since;
  int f=elapsed>=duration?256:(int)(elapsed*192U/duration)+smooth_fraction(elapsed,duration)/4;
  int delta=r->to-r->from;
@@ -1029,7 +1070,7 @@ static int32_t ruler_bitmap(const RuntimeDisplayDraw *d,uint32_t size)
  if(d->op!=DISPLAY_BITMAP)return DISPLAY_INVALID;
  for(unsigned row=0;row<d->data.bitmap.height;row++) {
   int y=d->y+(int)row;
-  if(y<0 || y>=30)continue;
+  if(y<0 || y>=RULER_HEIGHT)continue;
   for(unsigned col=0;col<d->data.bitmap.width;col++) {
    int x=d->x+(int)col;
    if(x>=0 && x<W)plot_buffer.ruler[y][x]=d->data.bitmap.pixels[row*d->data.bitmap.stride+col];
@@ -1038,92 +1079,74 @@ static int32_t ruler_bitmap(const RuntimeDisplayDraw *d,uint32_t size)
  return 0;
 }
 
-static int ruler_position,ruler_stage,ruler_q8,ruler_target,ruler_valid;
-static uint32_t ruler_time;
+static int ruler_position,ruler_valid,ruler_dirty;
 static unsigned painted_iso,painted_pair;
 static int painted_ev;
-enum { PAIR_INK=0x97ee, PAIR_BG=0x0923 };
+enum { PAIR_INK=0x97ee, PAIR_BG=0x0923, RECOMMENDED_TICK_WIDTH=7 };
 static unsigned marked_shutter;
 static void aperture_tick(const RuntimeApi *api,unsigned i,int selected)
 {
  int x=25+apertures[i].av*3;
  ui_aa_field(api,x-14,63,apertures[i].name,selected?PAIR_INK:0xffff,16,28,1,selected?PAIR_BG:0);
- ui_rect(api,x-1,80,3,11,selected?PAIR_INK:UI_CYAN);
+ uint16_t pixels[RECOMMENDED_TICK_WIDTH*11];
+ for(unsigned row=0;row<11;row++)
+  for(unsigned col=0;col<RECOMMENDED_TICK_WIDTH;col++)
+   pixels[row*RECOMMENDED_TICK_WIDTH+col]=selected?PAIR_INK:col>=2 && col<=4?UI_CYAN:0;
+ RuntimeDisplayDraw tick={.op=DISPLAY_BITMAP,.x=x-RECOMMENDED_TICK_WIDTH/2,.y=80,
+  .data.bitmap={.pixels=pixels,.count=sizeof(pixels)/sizeof(*pixels),
+                .width=RECOMMENDED_TICK_WIDTH,.height=11,.stride=RECOMMENDED_TICK_WIDTH}};
+ api->display_draw(&tick,sizeof(tick));
 }
 static void draw_ruler(const RuntimeApi *api,int position)
 {
- RuntimeApi canvas=*api;
- canvas.display_draw=ruler_bitmap;
- for(unsigned y=0;y<30;y++)
+ RuntimeApi canvas={.should_stop=api->should_stop,.display_draw=ruler_bitmap};
+ ruler_dirty=1;
+ for(unsigned y=0;y<RULER_HEIGHT;y++)
   for(unsigned x=0;x<W;x++)plot_buffer.ruler[y][x]=0;
  for(unsigned i=0;i<sizeof(shutters)/sizeof(*shutters);i++) {
   int x=25+position-3*shutters[i].tv;
   if(x < -15 || x>=W+15)continue;
-  uint16_t ink=i==marked_shutter?PAIR_INK:UI_GOLD;
-  for(int col=x-1;col<=x+1;col++)if(col>=0 && col<W)
+  int selected=i==marked_shutter;
+  uint16_t ink=selected?PAIR_INK:UI_GOLD;
+  int half=selected?RECOMMENDED_TICK_WIDTH/2:1;
+  for(int col=x-half;col<=x+half;col++)if(col>=0 && col<W)
    for(unsigned row=0;row<11;row++)plot_buffer.ruler[row][col]=ink;
   int wide=shutters[i].tv>=100;
   int width=wide?30:26;
   ui_aa_field(&canvas,x-width/2,wide?17:16,shutters[i].name,ink,wide?10:12,width,1,
               i==marked_shutter?PAIR_BG:0);
  }
- /* Update the union of old and new scale bounds, including departing glyphs.
-  * Ticks occupy rows 0..10 and labels 16..27. The page background is black. */
- int left=position-320,right=position+130;
- if(ruler_valid) {
-  if(ruler_position-320<left)left=ruler_position-320;
-  if(ruler_position+130>right)right=ruler_position+130;
- }
- if(left<0)left=0;
- if(right>W)right=W;
- unsigned width=(unsigned)(right-left);
- for(unsigned y=0;y<28;) {
-  unsigned end=y<11?11:28;
-  unsigned rows=end-y<3?end-y:3;
-  uint16_t *pixels=plot_buffer.ruler[y];
-  if(width<W) {
-   /* Pack the clipped region for Runtime's contiguous bitmap transfer. */
-   for(unsigned row=0;row<rows;row++)
-    for(unsigned x=0;x<width;x++)
-     plot_buffer.ruler[y+(row*width+x)/W][(row*width+x)%W]=plot_buffer.ruler[y+row][left+x];
-  }
-  RuntimeDisplayDraw d={.op=DISPLAY_BITMAP,.x=left,.y=93+y,
-    .data.bitmap={.pixels=pixels,.count=width*rows,.width=width,.height=rows,.stride=width}};
-  if(api->display_draw(&d,sizeof(d)))return;
+ /* Stream the fully composed scale with the background between ticks and
+  * labels. A retry replaces the entire region after any partial transfer. */
+ RuntimeDisplayRegion region={.y=RULER_Y,.width=W,.height=RULER_HEIGHT};
+ if(api->display_stream_begin(&region,sizeof(region)))return;
+ unsigned y=0;
+ while(y<RULER_HEIGHT && !api->should_stop()) {
+  RuntimeDisplayBuffer buffer;
+  if(api->display_stream_acquire(&buffer,sizeof(buffer)))break;
+  unsigned rows=RULER_HEIGHT-y;
+  if(rows>buffer.rows)rows=buffer.rows;
+  if(!rows || buffer.stride<W || buffer.count<rows*buffer.stride)break;
+  for(unsigned row=0;row<rows;row++)
+   for(unsigned x=0;x<W;x++)buffer.pixels[row*buffer.stride+x]=plot_buffer.ruler[y+row][x];
+  if(api->display_stream_submit(buffer.token,rows))break;
   y+=rows;
-  if(y==11)y=16;
  }
- ruler_position=position;
+ int drained=api->display_stream_end();
+ if(y==RULER_HEIGHT && !drained) {
+  ruler_position=position;
+  ruler_dirty=0;
+ }
 }
 
-static void animate_ruler(const RuntimeApi *api)
+static void meter_number(const RuntimeApi *api,int target)
 {
- if(!ruler_valid || ruler_position==ruler_target)return;
- /* Two low-pass stages retain momentum across new exposure samples. */
- uint32_t now=api->millis(),elapsed=now-ruler_time;
- ruler_time=now;
- int goal=ruler_target*256;
- if(elapsed>=240U)ruler_stage=ruler_q8=goal;
- else while(elapsed) {
-  int dt=elapsed>4U?4:(int)elapsed;
-  ruler_stage+=(goal-ruler_stage)*dt/(32+dt);
-  ruler_q8+=(ruler_stage-ruler_q8)*dt/(32+dt);
-  elapsed-=dt;
- }
- int next=ruler_q8>=0?(ruler_q8+128)/256:(ruler_q8-128)/256;
- if(next==ruler_target)ruler_stage=ruler_q8=goal;
- if(next!=ruler_position)draw_ruler(api,next);
-}
-
-static void meter_number(const RuntimeApi *api,uint32_t now)
-{
- if(!reading_changed(0,now))return;
- int target=readings[0].shown;
+ if(painted_ev==target)return;
  if(target==INT32_MIN) {
   ui_center_field(api,77,17,"--",0xffff,32,116);
  } else {
   int magnitude=target<0?-target:target;
-  int first=painted_ev==INT32_MIN;
+  int first=painted_ev==INT32_MIN || painted_ev==INT32_MAX;
   int previous=first?0:painted_ev<0?-painted_ev:painted_ev;
   /* Center the complete EV string. Reserve the width of digit 0 so
    * the decimal point stays fixed when the fractional digit changes. */
@@ -1153,9 +1176,7 @@ static void meter_number(const RuntimeApi *api,uint32_t now)
 static void meter_draw(const RuntimeApi *api)
 {
  int target=meter_ev==INT32_MIN?INT32_MIN:meter_ev+meter_iso[iso_index].offset;
- uint32_t now=api->millis();
- set_reading(0,target,now,painted_iso!=iso_index);
- meter_number(api,now);
+ meter_number(api,target);
  if(painted_iso!=iso_index) {
   ui_center_field(api,219,17,meter_iso[iso_index].name,UI_GOLD,32,98);
   painted_iso=iso_index;
@@ -1165,22 +1186,18 @@ static void meter_draw(const RuntimeApi *api)
   if(painted_pair==status)return;
   if(painted_pair<1000U)aperture_tick(api,painted_pair/32U,0);
   painted_pair=status;
-  if(ruler_valid)ui_rect(api,0,93,320,30,0);
-  ruler_valid=0;
+  if(ruler_valid)ui_rect(api,0,RULER_Y,W,RULER_HEIGHT,0);
+  ruler_valid=ruler_dirty=0;
   ui_rect(api,12,143,296,21,0);
   ui_center_field(api,160,149,target==INT32_MIN?"等待有效信号":"超出量程",UI_GOLD,12,260);
   return;
  }
  MeterPair pair=meter_recommend(target);
- int changed=!ruler_valid || marked_shutter!=pair.shutter;
+ int redraw_ruler=ruler_dirty || !ruler_valid ||
+                  ruler_position!=target*3 || marked_shutter!=pair.shutter;
  marked_shutter=pair.shutter;
- if(!ruler_valid || ruler_position==ruler_target)ruler_time=now;
- ruler_target=target*3;
- if(!ruler_valid || ruler_target==ruler_position) {
-  ruler_stage=ruler_q8=ruler_target*256;
-  if(changed)draw_ruler(api,ruler_target);
- }
  ruler_valid=1;
+ if(redraw_ruler)draw_ruler(api,target*3);
  unsigned key=pair.aperture*32U+pair.shutter;
  if(painted_pair==key)return;
  unsigned previous=painted_pair;
@@ -1207,26 +1224,17 @@ void meter_iso_change(const RuntimeApi *api,int reset)
  meter_draw(api);
 }
 
-static int pending_ev;
 static void meter_sample(const RuntimeApi *api,int ev)
 {
- /* Confirm only one-tenth fluctuations. Larger changes take effect immediately. */
- if(ev!=INT32_MIN && meter_ev!=INT32_MIN && ev!=meter_ev &&
-    ev>=meter_ev-1 && ev<=meter_ev+1 && pending_ev!=ev) {
-  pending_ev=ev;
-  return;
- }
- pending_ev=INT32_MIN;
  if(ev!=meter_ev){meter_ev=ev;meter_draw(api);}
 }
 
 static void meter_init(const RuntimeApi *api)
 {
- reset_readings();
- painted_ev=INT32_MIN;
+ painted_ev=INT32_MAX;
  painted_iso=painted_pair=UINT32_MAX;
+ ruler_valid=ruler_dirty=0;
  meter_ev=INT32_MIN;
- pending_ev=INT32_MIN;
  ui_center_field(api,77,4,"测光 EV",UI_CYAN,12,110);
  ui_center_field(api,219,4,"ISO",UI_GOLD,12,80);
  ui_rect(api,148,8,1,35,UI_RULE);
@@ -1266,7 +1274,8 @@ static void meter_value(const RuntimeApi *api,unsigned column,int value)
 {
  uint32_t now=api->millis();
  set_reading(column,value,now,held || painting_page);
- if(reading_changed(column,now))paint_meter_value(api,column,readings[column].shown);
+ if((held || painting_page || readings[column].shown==INT32_MAX) &&
+    reading_changed(column,now))paint_meter_value(api,column,readings[column].shown);
 }
 
 void spectrum_display_metric(const RuntimeApi *api,uint32_t kind,const RuntimeSensorReading *f,int32_t error)
@@ -1345,7 +1354,7 @@ void spectrum_display_power(const RuntimeApi *api,const RuntimePowerReading *r)
 int spectrum_display_busy(void)
 {
  if(!display_page && plot_moving)return 1;
- if(display_page==METER_PAGE)return (ruler_valid && ruler_position!=ruler_target) || readings[0].shown!=readings[0].to;
+ if(display_page==METER_PAGE)return ruler_dirty;
  for(unsigned i=0;i<5;i++)if(readings[i].shown!=INT32_MAX && readings[i].to!=readings[i].shown)return 1;
  return 0;
 }
@@ -1354,10 +1363,11 @@ void spectrum_display_animate(const RuntimeApi *api)
 {
  if(!ready || api->should_stop() || (api->key_pressed && api->key_pressed()))return;
  uint32_t now=api->millis();
- if(now-last_motion>=(display_page==METER_PAGE?10U:16U)) {
+ if(display_page==METER_PAGE && ruler_dirty)meter_draw(api);
+ unsigned frame_ms=display_page?16U:SPECTRUM_NUMBER_FRAME_MS;
+ if(now-last_motion>=frame_ms) {
   last_motion=now;
-  if(display_page==METER_PAGE){animate_ruler(api);meter_number(api,now);}
-  else if(filter_page(display_page))glass_animate_values(api,now);
+  if(filter_page(display_page))glass_animate_values(api,now);
   else if(!display_page) {
    for(unsigned i=0;i<4;i++)
     if(reading_changed(i,now))paint_meter_value(api,i,readings[i].shown);
@@ -1587,7 +1597,7 @@ static void init_page(const RuntimeApi *api,int replay)
  if(!(api->capabilities&RUNTIME_CAP_DISPLAY) || !api->display_draw || !api->display_get_info || !api->display_fill ||
     !api->display_stream_begin || !api->display_stream_acquire || !api->display_stream_submit || !api->display_stream_end)return;
  RuntimeDisplayInfo info;
- if(api->display_get_info(&info,sizeof(info)) || info.width!=W || info.height!=172)return;
+ if(api->display_get_info(&info,sizeof(info)) || info.width!=W || info.height!=LCD_HEIGHT)return;
  if(api->display_fill(0))return;
  reset_readings();
  flicker_seen=0;flicker_frequency=0;flicker_stamp=0;

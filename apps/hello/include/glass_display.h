@@ -261,8 +261,13 @@ static void glass_status(const RuntimeApi *api)
  char *end=number(progress+4,glass_count);
  *end++='/';
  *number(end,GLASS_FRAMES)=0;
- (void)ui_field(api,79,7,glass_frozen?"AVG 已锁定":progress,second?tint:0xbdf7,12,140);
- const char *hint=glass_notice?glass_notice:second?(glass_frozen?"单击继续  双击重置":"单击锁定  双击重置"):"移开滤镜后单击采集参考值";
+ if(display_page==UV_FILTER_PAGE && glass_frozen)
+  (void)ui_aa_field(api,79,7,"已锁定",0xffe0,12,140,1,0x6323);
+ else
+  (void)ui_field(api,79,7,glass_frozen?"AVG 已锁定":progress,second?tint:0xbdf7,12,140);
+ const char *hint=glass_frozen?"单击继续  双击重置":
+                  glass_notice?glass_notice:
+                  second?"单击锁定  双击重置":"移开滤镜后单击采集参考值";
  if(!glass_notice && !glass_live_valid && !glass_frozen)hint="等待有效信号";
  (void)ui_center_field(api,160,display_page==UV_FILTER_PAGE?148:159,hint,glass_notice?0xffe0:second?tint:0xbdf7,12,260);
 }
@@ -360,7 +365,6 @@ static void glass_render(const RuntimeApi *api)
  int live=glass_live_valid && !glass_notice;
  int valid=glass_frozen || live;
  const GlassSample *reading=glass_frozen?&glass_locked:&glass_current;
- const GlassSample *latest=live?&glass_window[(glass_cursor+GLASS_FRAMES-1)%GLASS_FRAMES]:0;
  int layout=glass_panel_stage!=second;
  if(layout) {
   reset_readings();
@@ -409,17 +413,16 @@ static void glass_render(const RuntimeApi *api)
   set_reading(0,valid?(int)(reading->lux/1000):INT32_MIN,started,0);
  }
  glass_animate_values(api,started);
- uint32_t plot_scale=second && live?glass_scale(latest):65536;
  uint64_t peak=1;
  for(unsigned i=0;i<51;i++) {
   if(second && glass_reference.spd[i]>peak)peak=glass_reference.spd[i];
-  uint64_t cur=live?((uint64_t)latest->spd[i]*plot_scale>>16):0;
+  uint64_t cur=valid?((uint64_t)reading->spd[i]*scale>>16):0;
   if(cur>peak)peak=cur;
  }
  for(unsigned x=0;x<188;x++)palette[x]=color(380+x*400/187);
  if(second)glass_geometry(&glass_reference,0,65536,peak);
  if(glass_interrupted(api))return;
- if(live)glass_geometry(latest,188*4,plot_scale,peak);
+ if(valid)glass_geometry(reading,188*4,scale,peak);
  glass_geometry_ms=api->millis?api->millis()-started:0;
  if(glass_interrupted(api))return;
  RuntimeDisplayRegion region={.x=12,.y=35,.width=188,.height=112};
@@ -438,7 +441,7 @@ static void glass_render(const RuntimeApi *api)
    unsigned yy=y+row;uint16_t bg=(yy==110 || yy==82 || yy==54 || yy==26)?0x18e3:0;
    unsigned slot=x*4;
    if(second && yy>=stroke_hi[slot] && yy<=stroke_hi[slot+1])bg=glass_blend(bg,0x9cf3,glass_coverage(0,x,yy,1));
-   if(live && yy>=stroke_hi[slot+2] && yy<=stroke_hi[slot+3])bg=glass_blend(bg,palette[x],glass_coverage(188*4,x,yy,0));
+   if(valid && yy>=stroke_hi[slot+2] && yy<=stroke_hi[slot+3])bg=glass_blend(bg,palette[x],glass_coverage(188*4,x,yy,0));
    buffer.pixels[row*buffer.stride+x]=bg;
   }
   transfer_start=api->millis?api->millis():0;
@@ -495,6 +498,10 @@ static void glass_poll(const RuntimeApi *api)
  uint32_t now=api->millis();
  if((uint32_t)(now-glass_poll_at)<40)return;
  glass_poll_at=now;
+ if(glass_frozen) {
+  if(glass_redraw)glass_render(api);
+  return;
+ }
  int uv_changed=display_page==UV_FILTER_PAGE && uv_poll(api,now);
  GlassSample next;
  if(glass_read(api,&next)) {
@@ -514,6 +521,6 @@ static void glass_poll(const RuntimeApi *api)
   glass_live_valid=0;glass_notice="等待有效信号";glass_render(api);
  } else if(uv_changed && glass_live_valid) {
   uv_apply(&glass_current);
-  if(!glass_frozen)glass_render(api);
+  glass_render(api);
  } else if(glass_redraw)glass_render(api);
 }
